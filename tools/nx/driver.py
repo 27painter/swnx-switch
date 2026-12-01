@@ -21,6 +21,7 @@ Portability rules for this file
 """
 
 import json
+import math
 import os
 import sys
 import time
@@ -145,10 +146,40 @@ def names_of(obj, filters=None, limit=None):
 
 def enum_name(value):
     """``str()`` an NXOpen enum, tolerating plain ints and odd wrappers."""
+    if value is None:
+        return "?"
     try:
-        return "%s" % (value,)
+        text = ("%s" % (value,)).strip()
+        return text or "?"
     except Exception:
         return "?"
+
+
+def _f_clean(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(num):
+        return None
+    if num == 0.0:
+        return 0.0
+    return num
+
+
+def _round_list(values, scale=1.0, digits=6):
+    if not values:
+        return None
+    out = []
+    for item in values:
+        clean = _f_clean(item)
+        if clean is None:
+            return None
+        rounded = round(clean * scale, digits)
+        out.append(0.0 if rounded == 0.0 else rounded)
+    return out
 
 
 def part_units(part):
@@ -193,13 +224,18 @@ def safe_attr(obj, name, default=None):
 def vec3(value):
     """Read a Point3d/Vector3d-ish value into [x, y, z] or None."""
     try:
-        return [float(value.X), float(value.Y), float(value.Z)]
+        coords = (_f_clean(value.X), _f_clean(value.Y), _f_clean(value.Z))
+        if all(c is not None for c in coords):
+            return list(coords)
     except Exception:
         pass
     try:
-        return [float(value[0]), float(value[1]), float(value[2])]
+        coords = (_f_clean(value[0]), _f_clean(value[1]), _f_clean(value[2]))
+        if all(c is not None for c in coords):
+            return list(coords)
     except Exception:
         return None
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -633,13 +669,18 @@ def _step_export_attempt(session, part, src, out, strategy):
             creator.ExportAs = nxopen.StepCreator.ExportAsOption.Ap242
         else:
             creator.ExportAs = nxopen.StepCreator.ExportAsOption.Ap214
-        settings_rel = strategy.get("settings")
-        if settings_rel:
-            base = os.environ.get("UGII_BASE_DIR") or os.environ.get("NX_HOME") or ""
-            settings_path = os.path.join(base, settings_rel) if base else ""
-            if settings_path and os.path.exists(settings_path):
-                creator.SettingsFile = settings_path
-                record["settings_file"] = settings_path
+        env_settings = os.environ.get("SWNX_NX_STEP_SETTINGS")
+        if env_settings and os.path.exists(env_settings):
+            creator.SettingsFile = env_settings
+            record["settings_file"] = env_settings
+        else:
+            settings_rel = strategy.get("settings")
+            if settings_rel:
+                base = os.environ.get("UGII_BASE_DIR") or os.environ.get("NX_HOME") or ""
+                settings_path = os.path.join(base, settings_rel) if base else ""
+                if settings_path and os.path.exists(settings_path):
+                    creator.SettingsFile = settings_path
+                    record["settings_file"] = settings_path
         creator.ObjectTypes.Solids = True
         creator.InputFile = src
         creator.OutputFile = out
@@ -672,6 +713,11 @@ def _step_export_attempt(session, part, src, out, strategy):
     record["ok"] = bool(
         stats.get("exists") and (stats.get("size") or 0) > 0 and (stats.get("marker") or 0) > 0
     )
+    if not record["ok"] and os.path.exists(out):
+        try:
+            os.remove(out)
+        except OSError:
+            pass
     return record
 
 
@@ -708,13 +754,17 @@ def probe_parasolid_export(ufs, part, out_dir):
     return record
 
 
-def _import_to_enum_member(nxopen, label):
+def _import_to_enum_member(nxopen, label, importer=None):
     """Return the ``ImportToOption`` member named ``label`` (WorkPart/NewPart)."""
+    candidates = []
+    if importer is not None:
+        candidates.extend([importer, type(importer)])
     for class_name in ("Step203Importer", "Step214Importer", "Step242Importer"):
         cls = getattr(nxopen, class_name, None)
-        if cls is None:
-            continue
-        option = getattr(cls, "ImportToOption", None)
+        if cls is not None:
+            candidates.append(cls)
+    for owner in candidates:
+        option = getattr(owner, "ImportToOption", None)
         if option is None:
             continue
         member = getattr(option, label, None)
@@ -760,6 +810,11 @@ def _open_exchange_as_part_attempt(session, ufs, src, out):
         record["ok"] = bool(record["bodies"] > 0 and record["saved"])
     except Exception:
         record["error"] = one_line(caught())
+    if not record["ok"] and os.path.exists(out):
+        try:
+            os.remove(out)
+        except OSError:
+            pass
     return record
 
 
@@ -804,7 +859,7 @@ def _import_step_attempt(
             if import_to == "NewPart" and hasattr(importer, "OutputFile"):
                 # NX1926+ importers can name the generated part file directly.
                 importer.OutputFile = out
-            member = _import_to_enum_member(nxopen, import_to)
+            member = _import_to_enum_member(nxopen, import_to, importer=importer)
             if member is not None:
                 importer.ImportTo = member
             importer.Commit()
@@ -836,6 +891,11 @@ def _import_step_attempt(
         record["ok"] = bool(record["bodies"] > 0 and record["saved"])
     except Exception:
         record["error"] = one_line(caught())
+    if not record["ok"] and os.path.exists(out):
+        try:
+            os.remove(out)
+        except OSError:
+            pass
     return record
 
 
@@ -920,11 +980,33 @@ def _file_stats(path, marker):
         return stats
     stats["exists"] = True
     stats["size"] = os.path.getsize(path)
+    chunk_size = 1 << 20
+    mlen = len(marker) if marker else 0
+    overlap = max(mlen - 1, 0)
     try:
+        count = 0
+        head = None
+        tail = b""
         with open(path, "rb") as handle:
-            data = handle.read()
-        stats["marker"] = data.count(marker)
-        stats["head"] = data[:24].decode("latin-1", "replace")
+            while True:
+                chunk = handle.read(chunk_size)
+                if head is None:
+                    head = chunk[:24]
+                if not chunk:
+                    break
+                buf = tail + chunk
+                if mlen:
+                    pos = 0
+                    while True:
+                        idx = buf.find(marker, pos)
+                        if idx == -1:
+                            break
+                        count += 1
+                        pos = idx + mlen
+                    start_tail = max(pos, len(buf) - overlap)
+                    tail = buf[start_tail:] if overlap else b""
+        stats["marker"] = count
+        stats["head"] = (head or b"").decode("latin-1", "replace")
     except Exception:
         stats["marker"] = None
     return stats
@@ -955,9 +1037,11 @@ def handle_probe(request, payload):
     if isinstance(inputs, str) and inputs:
         inputs = [inputs]
     if not inputs:
-        inputs = [
+        env_probe = os.environ.get("SWNX_NX_PROBE_PART")
+        inputs = [env_probe] if env_probe else []
+        inputs.append(
             os.path.join(WORKDIR, "..", "..", "..", "nx_sw_test", "probe_part.prt"),
-        ]
+        )
     state = {"part": None, "part_path": None, "part_info": None}
     for path in inputs:
         path = os.path.abspath(path)
@@ -1079,9 +1163,9 @@ def _mass_of(part, bodies):
     measure = part.MeasureManager.NewMassProperties(units, [0.999], bodies)
     props = {}
     for key, attribute in (("volume_mm3", "Volume"), ("surface_area_mm2", "Area"), ("mass_kg", "Mass")):
-        value = safesafe(lambda name=attribute: getattr(measure, name))
-        if isinstance(value, (int, float)):
-            props[key] = float(value)
+        value = _f_clean(safesafe(lambda name=attribute: getattr(measure, name)))
+        if value is not None:
+            props[key] = value
     centroid = vec3(safe_attr(measure, "Centroid"))
     if centroid:
         props["centroid_mm"] = centroid
@@ -1275,20 +1359,20 @@ def _extract_surfaces(part, ufs, doc, ir, scale, max_entries=120):
             # UF code staying stable between NX releases; fall back to the code
             # table only when the enum cannot be read.
             kind = _solid_face_kind(face) or FACE_TYPES.get(code, "other")
-            try:
-                origin = [round(component * scale, 3) for component in vec3(data[1])]
-            except Exception:
-                origin = None
-            axis = vec3(data[2])
+            origin = _round_list(vec3(data[1]), scale=scale, digits=6)
+            axis = _round_list(vec3(data[2]), scale=1.0, digits=9)
             radius = None
             if len(data) > 4 and kind in ("cylinder", "cone", "sphere", "torus"):
-                radius = round(float(data[4]) * scale, 4)
+                rad_clean = _f_clean(data[4])
+                if rad_clean is not None:
+                    rad_rounded = round(rad_clean * scale, 6)
+                    radius = 0.0 if rad_rounded == 0.0 else rad_rounded
             normal = axis if kind == "plane" else None
             key = (
                 kind,
                 radius,
-                tuple(round(component, 3) for component in axis) if axis else None,
-                tuple(origin) if origin else None,
+                tuple(_round_list(axis, scale=1.0, digits=6) or ()) if axis else None,
+                tuple(_round_list(origin, scale=1.0, digits=6) or ()) if origin else None,
             )
             entry = groups.get(key)
             if entry is None:
@@ -1322,9 +1406,10 @@ def _extract_surfaces(part, ufs, doc, ir, scale, max_entries=120):
                 measure = part.MeasureManager.NewFaceProperties(
                     area_unit, length_unit, 0.999, faces
                 )
-                area = safesafe(lambda m=measure: m.Area)
-                if isinstance(area, (int, float)):
-                    entry["area_mm2"] = round(float(area), 4)
+                area = _f_clean(safesafe(lambda m=measure: m.Area))
+                if area is not None:
+                    rounded_area = round(area, 6)
+                    entry["area_mm2"] = 0.0 if rounded_area == 0.0 else rounded_area
             except Exception:
                 area_enabled = False
                 ir.warn(
@@ -1373,6 +1458,11 @@ def _model_level(part, doc, ir):
 
 @handler("read")
 def handle_read(request, payload):
+    if sys.version_info < (3, 10):
+        raise RuntimeError(
+            "swnx_switch.ir requires Python 3.10+, batch NX has Python %d.%d"
+            % sys.version_info[:2]
+        )
     nxopen = _import_nxopen()
     from swnx_switch import ir
 
@@ -1691,7 +1781,7 @@ def _new_part(session, ufs, path):
     file_new = session.Parts.FileNew()
     try:
         file_new.Units = nxopen.Part.Units.Millimeters
-        file_new.TemplateFileName = "model-plain-1-mm-template.prt"
+        file_new.TemplateFileName = os.environ.get("SWNX_NX_MM_TEMPLATE") or "model-plain-1-mm-template.prt"
         file_new.UseBlankTemplate = False
         file_new.NewFileName = path
         part = file_new.Commit()
@@ -1817,6 +1907,11 @@ def handle_import(request, payload):
             except Exception:
                 warn("DEX Parasolid import failed: " + one_line(caught()))
         if not bodies:
+            if os.path.exists(out):
+                try:
+                    os.remove(out)
+                except OSError:
+                    pass
             payload["import"] = info
             payload["error"] = "Parasolid import produced 0 bodies from %s" % os.path.basename(src)
             return
@@ -1830,7 +1925,8 @@ def handle_import(request, payload):
     stats = {"bodies": len(bodies)}
     if bodies:
         stats["faces"] = sum(len(list(body.GetFaces())) for body in bodies)
-        box = _body_bbox(ufs, bodies[0], 1.0)
+        _unit_label, bbox_scale = part_units(target_part) if target_part is not None else ("Millimeters", 1.0)
+        box = _body_bbox(ufs, bodies[0], bbox_scale)
         if box:
             stats["bbox_min_mm"] = box[0]
             stats["bbox_max_mm"] = box[1]

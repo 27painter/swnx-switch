@@ -45,7 +45,7 @@ conversion, returning a `pass` / `warn` / `fail` verdict**.
 | Read mass properties, bounding box, bodies, feature tree, sketches, surface digest and custom properties from `.sldprt` / `.prt` | Preserve the parametric feature tree, sketches or dimension relations (the target gets an imported body) |
 | Convert `.sldprt` ⇄ `.prt` with geometry agreeing to ~1e-9 | Translate features (e.g. rebuild an Extrude as an Extrude) |
 | Import/export `.step` / `.x_t` and turn them into native parts | Convert assemblies semantically; carry full drawing annotations/PMI |
-| Run 15 tolerance checks and produce a bilingual report after every conversion | Parse native binary formats, bypass CAD licences, or work without the apps installed |
+| Run 16 tolerance checks and produce a bilingual report after every conversion | Parse native binary formats, bypass CAD licences, or work without the apps installed |
 | Expose 8 tools over MCP to any AI client (including async jobs) | Act as a GUI modeller (it ships a double-click menu, not a CAD UI) |
 
 **Design trade-off**: instead of guessing features (unreliable and unverifiable), move exact B-Rep and
@@ -64,7 +64,7 @@ report honestly what was lost.
 | Disk | 1–30 MB of temp files per conversion; `work/` is disposable | — |
 
 No third-party CAD library is required on the Python side (no OCCT / pythonocc / FreeCAD).
-`pytest` is optional: `scripts/run_tests.py` runs all 138 tests with plain Python.
+`pytest` is optional: `scripts/run_tests.py` runs all 157 tests with plain Python.
 
 ## 3. Install and quick start
 
@@ -87,7 +87,7 @@ swnx-switch probe          :: available from any directory
 
 Follow [plugin/README.md](plugin/README.md): link `plugin/` into the DSH profile dependencies and
 bundles, run `pnpm install`, restart DSH, and the agent can call `swnx_convert_part` and the other
-five tools.
+seven tools (8 MCP tools total).
 
 ### Option D: skill (teaches the AI when to use it and how to read verdicts)
 
@@ -138,7 +138,7 @@ swnx-switch.cmd convert "D:\path\part.prt" "D:\path\part.back.SLDPRT"
 | `probe` | Inspect the environment and both backends | `--json`, `--deep` (really starts/attaches once, 5–20 s) |
 | `read <file>` | Read a part into IR JSON | `--out`, `--via nx\|solidworks`, `--keep-app`, `--json` |
 | `brief <ir.json>` | Render the IR as a part brief | `--out` |
-| `convert <src> <dst>` | Convert, validate, report | `--mode`, `--step-variant`, `--force`, `--tolerance`, `--no-report`, `--report-dir`, `--keep-app`, `--preflight`, `--drop-intermediate`, `--json` |
+| `convert <src> <dst>` | Convert, validate, report | `--mode`, `--step-variant`, `--force`, `--tolerance`, `--no-report`, `--report-dir`, `--no-report-near`, `--keep-app`, `--preflight`, `--drop-intermediate`, `--json` |
 | `compare <ref> <cand>` | Compare two IR docs or two native files | `--tolerance`, `--json` |
 | `routes` | List supported conversion routes | `--json` |
 | `mcp` | Run the MCP stdio server | `--workdir`, `--outdir` |
@@ -154,10 +154,13 @@ target exists, `--mode` contradicts the target extension) and fails in milliseco
 | Variable | Purpose | Default |
 |---|---|---|
 | `NX_HOME` / `UGII_BASE_DIR` | NX install root | probed from the registry |
-| `SWNX_SLDPRT_EXE` / `SOLIDWORKS_EXE` | SLDWORKS.exe path | probed from the registry |
+| `SWNX_SW_EXE` / `SWNX_SLDPRT_EXE` / `SOLIDWORKS_EXE` | SLDWORKS.exe path | probed from the registry |
 | `SWNX_TIMEOUT` | Per-CAD-job timeout (seconds) | 900 |
 | `SWNX_NX_JOURNAL` | Override the NX journal | `tools/nx/driver.py` |
-| `SWNX_WORKDIR` / `SWNX_OUTDIR` | Run/output directories | `<repo>/work`, `<repo>/out` |
+| `SWNX_NX_MM_TEMPLATE` / `SWNX_NX_STEP_SETTINGS` | Override NX mm template / STEP settings file | NX defaults |
+| `SWNX_SW_TEMPLATE_DIR` | Additional directory to search SolidWorks templates | off |
+| `SWNX_WORKDIR` / `SWNX_OUTDIR` | Run/output directories | `<repo>/work`, `<repo>/out` (or `%LOCALAPPDATA%\swnx-switch`) |
+| `SWNX_LOCKDIR` | Cross-process backend lock directory | `%LOCALAPPDATA%\swnx-switch\locks` |
 | `SWNX_LIVE=1` | Enable tests that need the real CAD apps | off |
 | `SWNX_KEEP_APP=1` | Keep the CAD app running after a job for reuse | off |
 | `SWNX_SW_ATTACH_TIMEOUT` | Seconds to wait for SolidWorks to enter the COM ROT after launch | 90 |
@@ -178,7 +181,7 @@ python -m swnx_switch.ai.mcp_server
 |---|---|---|---|
 | `swnx_probe` | `deep?` | environment + backend state; with `deep=true` also launchable/reachable/last_error | <1 s / 5–20 s |
 | `swnx_read_part` | `path`, `via?`, `save_ir?`, `brief?`, `keep_app?` | summary + IR path + brief (no longer echoes the whole IR) | 8–60 s |
-| `swnx_convert_part` | `source`, `target`, `mode?`, `step_variant?`, `force?`, `report?`, `tolerance?`, `keep_app?`, `preflight?`, `report_dir?` | verdict + key checks + target sha256 + written path + report path | 1–5 min |
+| `swnx_convert_part` | `source`, `target`, `mode?`, `step_variant?`, `force?`, `report?`, `tolerance?`, `keep_app?`, `preflight?`, `report_dir?`, `report_near?` | verdict + key checks + target sha256 + written path + report path | 1–5 min |
 | `swnx_convert_start` | same as above | returns a `job_id` immediately; runs in the background | milliseconds |
 | `swnx_job_status` | `job_id` | state / stage / elapsed_s / per-stage `delta_s` with backend label / slim result | milliseconds |
 | `swnx_compare_parts` | `reference`, `candidate`, `tolerance?` | comparison result | seconds |
@@ -245,7 +248,7 @@ into a model context.
 ```
 source ──export──▶ .x_t / .step ──import──▶ target
    │                                          │
-   └── read IR (source app API) ── compare (15 checks) ── read IR (target app API) ──┘
+   └── read IR (source app API) ── compare (16 checks) ── read IR (target app API) ──┘
 ```
 
 | Source | Target | Preferred | Fallback |
@@ -272,15 +275,16 @@ The two sides are **what the two CAD applications report**, not a text guess ove
 
 | Check | Default tolerance | Severity |
 |---|---|---|
-| IR schema / units | valid, mm | required |
+| IR schema / declared units | valid, `mm` | required |
 | Body count | must match | required |
 | Volume | rel 1e-3 (abs floor 1e-3 mm³) | required |
 | Surface area | rel 2e-3 | required |
-| Bounding box, per axis / corners | 0.05 mm / 0.1 mm (rel 1e-3) | required |
-| Centroid | 0.05 mm | required (when both present) |
-| Mass / density consistency | rel 1e-3 / 1e-6 | required (when material is present) |
-| Face/edge counts | informational | optional |
-| Feature-tree delta | informational | optional |
+| Bounding box, per axis | 0.05 mm (rel 1e-3) | required |
+| Driver critical warnings (`driver_warnings`) | zero critical hits | required |
+| Bounding-box corners / centroid | 0.1 mm / 0.05 mm | optional |
+| Mass / density / mass-density consistency | rel 1e-3 / 1e-6 | optional |
+| Face/edge counts | informational | info |
+| Feature-tree delta | informational | info |
 
 **Verdict semantics**: `pass` (all required checks pass) / `warn` (only optional/informational
 anomalies, e.g. feature-tree loss; a **metadata** mismatch such as material density also lands here,
@@ -336,7 +340,7 @@ P1/P2s. 0.2.0 addresses each; the full phenomenon → root cause → fix → ver
 
 | Problem | How 0.2.0 handles it |
 |---|---|
-| Conversion succeeded but the tool returned `invalid output: value is not lossless JSON` | every exit goes through [wire.py](src/swnx_switch/ai/wire.py): `allow_nan=False` plus non-finite → `null`; `data` carries verdict/key checks/sha256/report path instead of the full comparison |
+| Conversion succeeded but the tool returned `invalid output: value is not lossless JSON` | every exit goes through [wire.py](src/swnx_switch/wire.py) (`ai/wire.py` re-exports it): `allow_nan=False` plus non-finite → `null`, lone surrogates sanitized, `-0.0` → `0.0`; `data` carries verdict/key checks/sha256/report path |
 | The second conversion silently waited 429 s and failed | COM activation retries with 2/5/10 s backoff, then ROT polling every 2 s (90 s default, `SWNX_SW_ATTACH_TIMEOUT`); failure hints include the log tail and decoded error codes |
 | SolidWorks would not start after repeated COM start/stop | `--keep-app` / `keep_app=true` reuses the running instance; after exiting, wait for the process to disappear and settle 1.5 s; write `diagnose.md` on connect failure |
 | Long conversion had no progress | `swnx_convert_start` + `swnx_job_status` (and CLI stage lines on stderr): `source_read → export → import → target_read → validate → report` |
@@ -364,7 +368,7 @@ Full list and the verified/unverified table: [docs/limitations.md](docs/limitati
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `environment error` / backend unavailable | NX/SW not found or pywin32 missing | set `NX_HOME` / `SWNX_SLDPRT_EXE`; `pip install pywin32` |
+| `environment error` / backend unavailable | NX/SW not found or pywin32 missing | set `NX_HOME` / `SWNX_SW_EXE` (`SWNX_SLDPRT_EXE`); `pip install pywin32` |
 | `pywintypes.com_error -2146959355 CO_E_SERVER_EXEC_FAILURE` | the DSH sandbox blocks out-of-process COM launch | run with `danger-full-access`, or run the CLI in a normal terminal |
 | NX log line `failed to initialize UFUN 948792` | NX cannot read its licence/user profile dirs | same as above |
 | `no exchange route succeeded` | both routes failed | read the per-attempt export/import logs |
@@ -388,11 +392,11 @@ silent no-op (use `ufs.Ps.ImportData`); the NX batch STEP translator is unusable
 CLI / MCP / DSH plugin / skill
         │
    pipeline.py   orchestration: read -> export -> import -> read back -> validate -> report
-   validate.py   15 tolerance checks (pure stdlib, no CAD needed)
+   validate.py   16 tolerance checks (pure stdlib, no CAD needed)
    report.py     Chinese Markdown + JSON reports
    ir.py         neutral model, builders, schema validation
    jobs.py       background job table (convert_start / job_status)
-   ai/wire.py    strict JSON at the tool boundary (no NaN/Infinity)
+   wire.py       strict lossless JSON at wire/report boundaries (ai/wire.py re-exports)
         │  Job(JSON) -> subprocess -> JobResult(JSON)
    backends/base.py   subprocess protocol, timeout, logging, cross-process lock per backend
    backends/nx.py  -> tools/nx/driver.py   NXOpen journal (NX embedded Python 3.10)
@@ -401,15 +405,15 @@ CLI / MCP / DSH plugin / skill
 
 | Path | Purpose |
 |---|---|
-| `src/swnx_switch/` | ir / pipeline / validate / report / cli / lock / paths / errors / jobs |
-| `src/swnx_switch/ai/` | brief / tools (registry) / mcp_server (stdio) / wire (strict JSON) |
+| `src/swnx_switch/` | wire / ir / pipeline / validate / report / cli / lock / paths / errors / jobs |
+| `src/swnx_switch/ai/` | brief / tools (8 MCP tools) / mcp_server (stdio) / wire (re-export) |
 | `src/swnx_switch/backends/` | base (protocol + lock) / nx.py / sw.py |
 | `tools/nx/driver.py` | NX batch journal (pure ASCII, 3.10-compatible) |
 | `tools/sw/driver.py` | SolidWorks COM driver (separate process, always writes a result file) |
 | `plugin/` | DSH plugin package (one MCP row; peer resolution for linked installs) |
 | `skills/swnx-switch/` | operating manual for the agent |
-| `scripts/` | `verify_e2e.py` / `run_tests.py` / `menu.ps1` |
-| `tests/` | IR, MCP protocol, validator, strict-JSON and job tests (138 tests, no CAD needed) |
+| `scripts/` | `verify_e2e.py` / `verify_wire.py` / `run_tests.py` / `menu.ps1` |
+| `tests/` | IR, MCP protocol, validator, strict-JSON and job tests (157 tests, no CAD needed) |
 | `docs/` | architecture / feasibility / research / limitations / evidence |
 
 Adding another CAD app: subclass `Backend` (`available` / `app_version` / `_command`), write a driver
@@ -419,7 +423,7 @@ that reads `SWNX_REQUEST` and writes `SWNX_RESULT`, register the format in `form
 ## 13. Development and testing
 
 ```bat
-:: full suite (no third-party dependencies, 138 tests)
+:: full suite (no third-party dependencies, 157 tests)
 python scripts\run_tests.py
 
 :: when pytest is available
@@ -461,7 +465,7 @@ design:
 ## 15. Version and roadmap
 
 **1.2.0 (current)**: fixes the last `probe --deep` wire failure (sanitiser skipped `-0.0`), reports
-per-stage `delta_s`, the written file name and same-name siblings, and adds `report_dir`; 138 tests.
+per-stage `delta_s`, the written file name and same-name siblings, adds `report_dir` / `--no-report-near`, and hardens P0/P1/P2 across validation, pipeline, backends, CLI/MCP, and plugin; 157 tests.
 
 **0.2.0**: reliability release on top of 0.1.0 — strict JSON tool boundary and slim
 payloads, async jobs (`convert_start` + `job_status`), SolidWorks COM retry and ROT polling,

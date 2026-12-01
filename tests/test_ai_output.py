@@ -344,6 +344,83 @@ def test_job_status_stage_entries_carry_delta() -> None:
         server.close()
 
 
+def test_tools_error_boundary_probe_offload_routes_version_and_clip() -> None:
+    import uuid
+    from swnx_switch import __version__
+    from swnx_switch.ai import tools as ai_tools
+    from swnx_switch.jobs import MANAGER
+
+    # Invalid arguments and non-dict arguments never raise out of call_tool.
+    bad_type = ai_tools.call_tool("swnx_read_part", "not-a-dict")  # type: ignore[arg-type]
+    assert bad_type["isError"] is True
+    missing_arg = ai_tools.call_tool("swnx_read_part", {})
+    assert missing_arg["isError"] is True and missing_arg["ok"] is False
+
+    routes = ai_tools.call_tool("swnx_list_routes", {})
+    assert routes["data"]["version"] == __version__
+
+    # Line-aware _clip
+    huge = "\n".join(f"line-{i}-" + ("x" * 100) for i in range(400))
+    clipped = ai_tools._clip(huge)
+    assert len(clipped) < len(huge)
+    assert clipped.split("\n\n… (truncated")[0].endswith("x" * 100)
+
+    # Lone surrogate sanitization via swnx_switch.wire
+    cleaned = wire.sanitize({"text": "ok-\ud800-end"})
+    assert wire.scan(cleaned) == []
+
+    # Probe deep payload offloaded to outdir
+    saved_probe = ai_tools.probe_environment
+    out_dir = REPO / "work" / f"test-probe-{uuid.uuid4().hex[:8]}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ai_tools.probe_environment = lambda deep=False: {
+            "deep": deep,
+            "backends": [{"backend": "sw", "deep_probe": {"ok": True, "payload": {"big": [1, 2, 3]}}}],
+        }
+        res = ai_tools.call_tool("swnx_probe", {"deep": True}, context={"outdir": str(out_dir)})
+        dp = res["data"]["backends"][0]["deep_probe"]
+        assert "payload" not in dp and dp["payload_omitted"] is True
+        assert Path(dp["payload_path"]).exists()
+    finally:
+        ai_tools.probe_environment = saved_probe
+
+    # _job_status returns isError=True when background job completes with ok=False.
+    jid = MANAGER.start("convert", lambda _p: {"ok": False, "verdict": "fail", "error": "boom"})
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        snap = MANAGER.get(jid)
+        if snap and snap["state"] != "running":
+            break
+        time.sleep(0.02)
+    status_res = ai_tools.call_tool("swnx_job_status", {"job_id": jid})
+    assert status_res["ok"] is False and status_res["isError"] is True
+
+    # Non-pass required/optional check promoted into key_checks + verdict_basis surfaced.
+    from swnx_switch.pipeline import ConversionResult
+
+    fake = ConversionResult(
+        ok=False,
+        source=Path("a.sldprt"),
+        target=Path("b.prt"),
+        source_format="sldprt",
+        target_format="prt",
+        run_dir=out_dir,
+        verdict="fail",
+        comparison={
+            "verdict": "fail",
+            "summary": {"verdict_basis": "失败: surface_area", "failed": ["surface_area"], "failed_optional": [], "warned": []},
+            "checks": [
+                {"id": "volume", "status": "pass", "severity": "required", "actual": 10.0, "expected": 10.0, "delta": 0.0, "tolerance": 0.1},
+                {"id": "ir_schema", "status": "fail", "severity": "required", "detail": "bad schema"},
+            ],
+        },
+    )
+    slim = ai_tools._slim_payload(fake)
+    assert any(c["id"] == "ir_schema" for c in slim["key_checks"])
+    assert slim["verdict_basis"] == "失败: surface_area"
+
+
 if __name__ == "__main__":  # pragma: no cover
     failures = 0
     for name, func in sorted(globals().items()):

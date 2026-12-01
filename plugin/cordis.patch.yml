@@ -3,9 +3,9 @@
 # One row: this package itself. It is a real cordis plugin (lib/index.js), not a
 # wrapper around a binary, so dsh imports it by name from the profile.
 #
-# On load the plugin locates the swnx-switch project (SWNX_SWITCH_HOME, or the
-# default checkout), verifies that the Python package is importable, and
-# registers one @deepseek-ai/dsh-mcp-client row:
+# On load the plugin locates the swnx-switch project (via SWNX_SWITCH_HOME or
+# relative to the plugin package), verifies that the Python package is
+# importable, and registers one @deepseek-ai/dsh-mcp-client row (8 MCP tools):
 #
 #   swnx-switch -> python -m swnx_switch.ai.mcp_server (stdio, 30 min tool timeout)
 #

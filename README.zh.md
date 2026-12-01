@@ -43,7 +43,7 @@
 | 读 `.sldprt` / `.prt` 的质量属性、包围盒、实体、特征树、草图、曲面摘要、自定义属性 | 不保留参数化特征树 / 草图 / 尺寸关系（目标端是导入实体） |
 | 在 `.sldprt` ⇄ `.prt` 之间转换，几何在 1e-9 量级一致 | 不做特征级"翻译"（Extrude→Extrude 这类重建） |
 | 读/导 `.step` / `.x_t`，把中间格式导入成原生件 | 不支持装配语义转换、工程图标注/PMI 的完整传递 |
-| 每次转换自动做 15 项容差校验并出中英文报告 | 不解析原生二进制格式、不绕过 CAD 许可证 |
+| 每次转换自动做 16 项容差校验并出中英文报告 | 不解析原生二进制格式、不绕过 CAD 许可证 |
 | 通过 MCP 给任意 AI 客户端提供 8 个工具（含异步作业与轮询） | 不是 GUI 软件（有双击菜单，但不是建模界面） |
 
 **设计取舍**：与其"猜特征"（不可靠、也无法验证），不如把 B-Rep 精确搬过去，并诚实报告丢了什么。
@@ -61,7 +61,7 @@
 | 磁盘 | 每次转换临时文件约 1–30 MB，`work/` 可随时清 | — |
 
 Python 侧**零第三方 CAD 依赖**（不需要 OCCT / pythonocc / FreeCAD）。测试可选 `pytest`，
-不装也能用 `scripts/run_tests.py` 跑全部 92 项测试。
+不装也能用 `scripts/run_tests.py` 跑全部 157 项测试。
 
 ## 3. 安装与快速开始
 
@@ -83,7 +83,7 @@ swnx-switch probe          :: 任意目录可用
 ### 方式 C：DSH 插件（把工具交给 agent）
 
 按 [plugin/README.md](plugin/README.md) 把 `plugin/` 链接进 DSH profile 的依赖与 bundles，
-`pnpm install` 后重启 DSH，agent 即可调用 `swnx_convert_part` 等 6 个工具。
+`pnpm install` 后重启 DSH，agent 即可调用 `swnx_convert_part` 等 8 个工具。
 
 ### 方式 D：Skill（告诉 AI 何时用、怎么判读）
 
@@ -91,7 +91,7 @@ swnx-switch probe          :: 任意目录可用
 已知坑、失败处理、汇报模板）。装到 skill 目录即可被 DSH 按需加载：
 
 ```bat
-copy /Y skills\swnx-switch\SKILL.md D:\cad-agents\dsh-skills\swnx-switch\SKILL.md
+copy /Y skills\swnx-switch\SKILL.md <your-skills-dir>\swnx-switch\SKILL.md
 ```
 
 ### 第一次使用：双击菜单
@@ -131,7 +131,7 @@ swnx-switch.cmd convert "D:\path\part.prt" "D:\path\part.back.SLDPRT"
 | `probe` | 探测环境与两个 backend | `--json`、`--deep`（真实启动/连接一次，5–20 s） |
 | `read <file>` | 读件 → IR JSON | `--out`、`--via nx\|solidworks`（读 STEP/Parasolid 时用哪个应用）、`--keep-app`、`--json` |
 | `brief <ir.json>` | IR → 中文零件简报 | `--out` |
-| `convert <src> <dst>` | 转换 + 校验 + 报告 | `--mode`、`--step-variant`、`--force`、`--tolerance`、`--no-report`、`--report-dir`、`--keep-app`、`--preflight`、`--drop-intermediate`、`--json` |
+| `convert <src> <dst>` | 转换 + 校验 + 报告 | `--mode`、`--step-variant`、`--force`、`--tolerance`、`--no-report`、`--report-dir`、`--no-report-near`、`--keep-app`、`--preflight`、`--drop-intermediate`、`--json` |
 | `compare <ref> <cand>` | 对比两个 IR 或两个原生件 | `--tolerance`、`--json` |
 | `routes` | 列出支持的转换路线 | `--json` |
 | `mcp` | 以 MCP stdio server 运行 | `--workdir`、`--outdir` |
@@ -146,10 +146,13 @@ swnx-switch.cmd convert "D:\path\part.prt" "D:\path\part.back.SLDPRT"
 | 变量 | 作用 | 默认 |
 |---|---|---|
 | `NX_HOME` / `UGII_BASE_DIR` | NX 安装根 | 自动探测注册表 |
-| `SWNX_SLDPRT_EXE` / `SOLIDWORKS_EXE` | SLDWORKS.exe 路径 | 自动探测注册表 |
+| `SWNX_SW_EXE` / `SWNX_SLDPRT_EXE` / `SOLIDWORKS_EXE` | SLDWORKS.exe 路径 | 自动探测注册表 |
 | `SWNX_TIMEOUT` | 单个 CAD 任务超时秒数 | 900 |
 | `SWNX_NX_JOURNAL` | 覆盖 NX 驱动脚本 | `tools/nx/driver.py` |
-| `SWNX_WORKDIR` / `SWNX_OUTDIR` | 运行目录 / 输出目录 | `<repo>/work`、`<repo>/out` |
+| `SWNX_NX_MM_TEMPLATE` / `SWNX_NX_STEP_SETTINGS` | 覆盖 NX 毫米模板 / STEP 配置文件 | NX 默认 |
+| `SWNX_SW_TEMPLATE_DIR` | 追加 SolidWorks 模板扫描目录 | 无 |
+| `SWNX_WORKDIR` / `SWNX_OUTDIR` | 运行目录 / 输出目录 | `<repo>/work`、`<repo>/out`（非源码检出回退 `%LOCALAPPDATA%\swnx-switch`） |
+| `SWNX_LOCKDIR` | 跨进程锁目录 | `%LOCALAPPDATA%\swnx-switch\locks` |
 | `SWNX_LIVE=1` | 启用需要真机的测试 | 关闭 |
 | `SWNX_KEEP_APP=1` | 转换/读件结束后保持 CAD 运行，供下次复用 | 关闭 |
 | `SWNX_SW_ATTACH_TIMEOUT` | 启动 SLDWORKS.exe 后等待 COM ROT 的秒数 | 90 |
@@ -169,7 +172,7 @@ python -m swnx_switch.ai.mcp_server
 |---|---|---|---|
 | `swnx_probe` | `deep?` | 环境 + backend 状态；`deep=true` 时包含 launchable/reachable/last_error | <1 s / 5–20 s |
 | `swnx_read_part` | `path`、`via?`、`save_ir?`、`brief?`、`keep_app?` | 摘要 + IR 路径 + 简报（不再回传 IR 全文） | 8–60 s |
-| `swnx_convert_part` | `source`、`target`、`mode?`、`step_variant?`、`force?`、`report?`、`tolerance?`、`keep_app?`、`preflight?`、`report_dir?` | verdict + 关键检查 + 目标 sha256 + 实际落盘路径 + 报告路径 | 1–5 min |
+| `swnx_convert_part` | `source`、`target`、`mode?`、`step_variant?`、`force?`、`report?`、`tolerance?`、`keep_app?`、`preflight?`、`report_dir?`、`report_near?` | verdict + 关键检查 + 目标 sha256 + 实际落盘路径 + 报告路径 | 1–5 min |
 | `swnx_convert_start` | 同上 | 立即返回 `job_id`，后台执行 | 毫秒级返回 |
 | `swnx_job_status` | `job_id` | state / stage / elapsed_s / 各阶段时间点与 `delta_s`（带 backend 标签）/ 完成后精简结果 | 毫秒级 |
 | `swnx_compare_parts` | `reference`、`candidate`、`tolerance?` | 对比结果 | 秒级 |
@@ -236,7 +239,7 @@ AI 会依次调 `swnx_probe` →（可选 `swnx_read_part`）→ `swnx_convert_s
 ```
 源件 ──源应用导出──▶ .x_t / .step ──目标应用导入──▶ 目标件
   │                                                    │
-  └──── 读 IR（源应用 API）── compare(15 项) ── 读 IR（目标应用 API）──┘
+  └──── 读 IR（源应用 API）── compare(16 项) ── 读 IR（目标应用 API）──┘
 ```
 
 | 源 | 目标 | 首选路线 | 备选 |
@@ -261,15 +264,16 @@ AI 会依次调 `swnx_probe` →（可选 `swnx_read_part`）→ `swnx_convert_s
 
 | 检查项 | 默认容差 | 判定 |
 |---|---|---|
-| IR 结构 / 单位 | 必须合法且为 mm | 必需 |
+| IR 结构 / 声明单位 | 必须合法且声明为 `mm` | 必需 |
 | 实体数量 | 必须相等 | 必需 |
 | 体积 | 相对 1e-3（绝对底 1e-3 mm³） | 必需 |
 | 表面积 | 相对 2e-3 | 必需 |
-| 包围盒 每轴 / 角点 | 0.05 mm / 0.1 mm（相对 1e-3） | 必需 |
-| 质心 | 0.05 mm | 必需（两侧都有时） |
-| 质量 / 密度一致性 | 相对 1e-3 / 1e-6 | 必需（有材料时） |
-| 面/边数量 | 仅信息 | 可选 |
-| 特征树差异 | 仅信息 | 可选 |
+| 包围盒每轴 | 0.05 mm（相对 1e-3） | 必需 |
+| 驱动致命警告 (`driver_warnings`) | 无严重告警 | 必需 |
+| 包围盒角点 / 质心 | 0.1 mm / 0.05 mm | 可选 |
+| 质量 / 密度 / 质量-密度一致性 | 相对 1e-3 / 1e-6 | 可选 |
+| 面/边数量 | 仅信息 | 仅信息 |
+| 特征树差异 | 仅信息 | 仅信息 |
 
 **结论语义**：`pass`（必需项全过）/ `warn`（只有可选/信息项异常，例如特征树丢失；
 材质密度这类**元数据**不匹配也归入 warn——几何必需项仍全部通过，密度不是形状）
@@ -320,7 +324,7 @@ AI 会依次调 `swnx_probe` →（可选 `swnx_read_part`）→ `swnx_convert_s
 
 | 问题 | 0.2.0 的处理 |
 |---|---|
-| 转换成功，工具却返回 `invalid output: value is not lossless JSON` | 出口统一走 [wire.py](src/swnx_switch/ai/wire.py)：`allow_nan=False` + 非有限数清洗成 `null`；`data` 只带 verdict/关键检查/sha256/报告路径，不再透传完整 comparison |
+| 转换成功，工具却返回 `invalid output: value is not lossless JSON` | 出口与落盘均走 [wire.py](src/swnx_switch/wire.py)（`ai/wire.py` 兼容重导出）：`allow_nan=False`、非有限数 → `null`、`-0.0` → `0.0`、孤立代理清洗；`data` 只带 verdict/关键检查/sha256/报告路径 |
 | 第二次转换静默等 429 s 后失败 | COM 激活退避重试（2/5/10 s）+ 启动后每 2 s 轮询 ROT（默认 90 s，`SWNX_SW_ATTACH_TIMEOUT`），失败提示带日志尾与错误码含义 |
 | 连续启停后 SolidWorks 起不来 | `--keep-app` / `keep_app=true` 复用实例；退出后等进程真正消失再静置 1.5 s；连接失败时写 `diagnose.md` |
 | 长任务没有进度 | `swnx_convert_start` + `swnx_job_status`（或 CLI 的 stderr 阶段输出）：`source_read → export → import → target_read → validate → report` |
@@ -345,7 +349,7 @@ AI 会依次调 `swnx_probe` →（可选 `swnx_read_part`）→ `swnx_convert_s
 
 | 症状 | 原因 | 处理 |
 |---|---|---|
-| `environment error` / backend unavailable | 找不到 NX/SW 或缺 pywin32 | 设 `NX_HOME` / `SWNX_SLDPRT_EXE`；`pip install pywin32` |
+| `environment error` / backend unavailable | 找不到 NX/SW 或缺 pywin32 | 设 `NX_HOME` / `SWNX_SW_EXE`（`SWNX_SLDPRT_EXE`）；`pip install pywin32` |
 | `pywintypes.com_error -2146959355 CO_E_SERVER_EXEC_FAILURE` | DSH 沙箱拦住了 COM 跨进程启动 | 用 `danger-full-access` 跑，或普通终端跑 CLI |
 | NX 日志只有 `failed to initialize UFUN 948792` | NX 读不到许可/用户配置目录 | 同上；沙箱外运行 |
 | `no exchange route succeeded` | 两条路线都失败 | 看每次 attempt 的 export/import 日志 |
@@ -369,12 +373,12 @@ SolidWorks 不能用 `OpenDoc6` 打开外来 `.prt`/`.x_t`（会打死 COM 服�
 CLI / MCP / DSH 插件 / skill
         │
    pipeline.py   转换编排：读件 → 导出 → 导入 → 读回 → 校验 → 报告（带阶段进度）
-   validate.py   15 项容差对比（纯 stdlib，不需要 CAD）
+   validate.py   16 项容差对比（纯 stdlib，不需要 CAD）
    report.py     中文 Markdown + JSON 报告
    ir.py         中性模型 + 构造器 + schema 校验
    jobs.py       后台作业表（convert_start / job_status）
-   ai/wire.py    工具出口的严格 JSON（拒绝 NaN/Infinity）
-        │  Job(JSON) → 子进程 → JobResult(JSON)
+   wire.py       工具与报告出口严格 JSON（ai/wire.py 重导出）
+        │  Job(JSON) -> 子进程 → JobResult(JSON)
    backends/base.py   子进程协议、超时、日志、按 backend 跨进程锁
    backends/nx.py  → tools/nx/driver.py   NXOpen journal（NX 内嵌 Python 3.10）
    backends/sw.py  → tools/sw/driver.py   pywin32 COM（宿主 Python 3.12，keep-app/诊断）
@@ -382,15 +386,15 @@ CLI / MCP / DSH 插件 / skill
 
 | 路径 | 作用 |
 |---|---|
-| `src/swnx_switch/` | ir / pipeline / validate / report / cli / lock / paths / errors / jobs |
-| `src/swnx_switch/ai/` | brief（简报）/ tools（工具注册表）/ mcp_server（stdio）/ wire（严格 JSON） |
+| `src/swnx_switch/` | wire / ir / pipeline / validate / report / cli / lock / paths / errors / jobs |
+| `src/swnx_switch/ai/` | brief（简报）/ tools（8 工具注册表）/ mcp_server（stdio）/ wire（重导出） |
 | `src/swnx_switch/backends/` | base（协议+锁）/ nx.py / sw.py |
 | `tools/nx/driver.py` | NX 批处理 journal（纯 ASCII，3.10 兼容） |
 | `tools/sw/driver.py` | SolidWorks COM 驱动（独立进程，失败也写结果 JSON；含 COM 重试/keep-app/diagnose） |
 | `plugin/` | DSH 插件包（注册一行 MCP；含 linked 插件的 peer 解析） |
 | `skills/swnx-switch/` | 给 AI 的操作手册 |
-| `scripts/` | `verify_e2e.py` / `run_tests.py` / `menu.ps1` |
-| `tests/` | IR、MCP 协议、严格 JSON、作业、校验器（138 项，无需 CAD） |
+| `scripts/` | `verify_e2e.py` / `verify_wire.py` / `run_tests.py` / `menu.ps1` |
+| `tests/` | IR、MCP 协议、严格 JSON、作业、校验器（157 项，无需 CAD） |
 | `docs/` | 架构 / 可行性 / 社区调研 / 限制 / 可靠性 / 证据 |
 
 扩展新 CAD：实现 `Backend` 子类（`available` / `app_version` / `_command`）→ 写读 `SWNX_REQUEST`、
@@ -399,7 +403,7 @@ CLI / MCP / DSH 插件 / skill
 ## 13. 开发与测试
 
 ```bat
-:: 全量测试（无第三方依赖，138 项）
+:: 全量测试（无第三方依赖，157 项）
 python scripts\run_tests.py
 
 :: 有 pytest 时
@@ -432,7 +436,7 @@ python scripts\verify_e2e.py --mode parasolid --force
 
 ## 15. 版本与路线图
 
-**1.2.0（当前）**：1.2.0 修掉 `probe --deep` 的唯一遗留报错（出口清洗漏 `-0.0`），并把阶段耗时、实际落盘名、同名旧文件提示、`report_dir` 补齐；138 项测试。
+**1.2.0（当前）**：修掉 `probe --deep` 出口清洗问题、补齐阶段耗时与就近报告控制，并完成 P0/P1/P2 全链路加固（校验、管线、驱动、CLI/MCP 与插件）；157 项测试。
 
 **0.2.0**：在 0.1.0 的双向转换/校验之上，按真实使用报告补可靠性：
 严格 JSON 出口与瘦身返回值、异步作业（`convert_start` + `job_status`）、SolidWorks COM 重试与

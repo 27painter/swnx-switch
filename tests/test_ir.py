@@ -44,11 +44,10 @@ def test_new_document_is_valid_and_mm_only() -> None:
 
 
 def test_roundtrip_json() -> None:
+    import uuid
+
     doc = _sample()
-    # A workspace-local scratch dir rather than pytest's tmp_path: the DSH file
-    # sandbox denies deletion in the system temp tree, and a test that cannot
-    # clean up should not depend on being allowed to.
-    scratch = Path(__file__).resolve().parents[1] / "work" / "test-ir"
+    scratch = Path(__file__).resolve().parents[1] / "work" / f"test-ir-{uuid.uuid4().hex[:8]}"
     scratch.mkdir(parents=True, exist_ok=True)
     path = scratch / "part.ir.json"
     ir.dump(doc, path)
@@ -88,6 +87,58 @@ def test_surface_kind_falls_back_to_other() -> None:
     doc = _sample()
     ir.add_surface(doc, "nurbs", area_mm2=1.0)
     assert doc["model"]["geometry_digest"]["other"][0]["kind"] == "other"
+
+
+def test_ir_builders_enforce_finite_and_bom_roundtrip() -> None:
+    import math
+    import uuid
+
+    from swnx_switch.errors import IRError
+
+    doc = _sample()
+    ir.set_material(doc, name="  PureWater  ", density_kg_m3=0.0)
+    assert doc["model"]["material"]["name"] == "PureWater"
+    assert doc["model"]["material"]["density_kg_m3"] == 0.0
+
+    for bad in (
+        lambda: ir.set_material(doc, density_kg_m3=-5.0),
+        lambda: ir.set_mass_properties(doc, volume_mm3=float("nan")),
+        lambda: ir.set_bbox(doc, min_mm=(10, 0, 0), max_mm=(5, 10, 10)),
+        lambda: ir.add_body(doc, name="bad", faces=True),  # type: ignore[arg-type]
+    ):
+        try:
+            bad()
+        except IRError:
+            pass
+        else:
+            raise AssertionError("expected IRError")
+
+    doc["model"]["mass_properties"]["centroid_mm"] = [-0.0, 0.0, -0.0]
+    scratch = Path(__file__).resolve().parents[1] / "work" / f"test-ir-bom-{uuid.uuid4().hex[:8]}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    dumped = ir.dump(doc, scratch / "neg.ir.json")
+    raw = dumped.read_bytes()
+    assert b"\r\n" not in raw and b"-0.0" not in raw
+
+    bom_path = scratch / "bom.ir.json"
+    bom_path.write_bytes(b"\xef\xbb\xbf" + raw)
+    assert ir.load(bom_path)["model"]["name"] == "bracket"
+
+    corrupt = scratch / "corrupt.ir.json"
+    corrupt.write_text("{not-json", encoding="utf-8")
+    for p in (corrupt, scratch / "missing.ir.json"):
+        try:
+            ir.load(p)
+        except IRError:
+            pass
+        else:
+            raise AssertionError(f"expected IRError for {p}")
+
+    # Summary must not crash on malformed nested entries.
+    broken = {"model": {"bodies": [{"faces": True}, "bad"], "features": "oops"}, "diagnostics": {"warnings": "oops"}}
+    summary = ir.summarize(broken)
+    assert summary["faces"] == 0 and summary["warnings"] == []
+    assert math.copysign(1.0, ir._vec([-0.0, 1.0, 2.0], 3)[0]) > 0
 
 
 if __name__ == "__main__":  # pragma: no cover - plain-run fallback

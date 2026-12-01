@@ -7,8 +7,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-export const PKG_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..");
+export const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const PKG = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, "package.json"), "utf8"));
 
 const MARKER = path.join("src", "swnx_switch", "ai", "mcp_server.py");
@@ -28,12 +29,10 @@ function isProjectHome(dir) {
 
 // Anchors, in order:
 //   1. SWNX_SWITCH_HOME (explicit override, also used by tests)
-//   2. the default checkout used on this machine
-//   3. plugin/.. and plugin/../.. (running from the checkout itself)
+//   2. plugin/.. and plugin/../.. (running from the checkout itself)
 export function projectCandidates() {
   const out = [];
   if (process.env.SWNX_SWITCH_HOME) out.push(path.resolve(process.env.SWNX_SWITCH_HOME));
-  out.push("D:\\27painter\\Documents\\swnx-switch");
   out.push(path.resolve(PKG_ROOT, ".."));
   out.push(path.resolve(PKG_ROOT, "..", ".."));
   return [...new Set(out)];
@@ -47,7 +46,7 @@ function probePython() {
   for (const candidate of candidates) {
     const res = spawnSync(candidate.command, [...candidate.args, "-c", "import sys;print(sys.executable)"], {
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 4000,
     });
     if (res.status === 0 && res.stdout && res.stdout.trim()) {
       return { exe: res.stdout.trim(), via: candidate.command };
@@ -74,4 +73,19 @@ export function missingPieces(layout) {
   if (!layout.home) missing.push(`project (looked in: ${projectCandidates().join(", ")})`);
   if (!layout.python) missing.push("python interpreter on PATH");
   return missing;
+}
+
+export function checkPackageVersion(layout) {
+  if (!layout || !layout.src) return null;
+  const initPath = path.join(layout.src, "swnx_switch", "__init__.py");
+  try {
+    const text = fs.readFileSync(initPath, "utf8");
+    const match = text.match(/__version__\s*=\s*["']([^"']+)["']/);
+    if (match && match[1] !== PKG.version) {
+      return `plugin version (${PKG.version}) differs from python package (${match[1]})`;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }

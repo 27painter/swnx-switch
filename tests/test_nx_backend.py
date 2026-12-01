@@ -12,7 +12,7 @@ Two layers, deliberately separated:
 
 Run with pytest::
 
-    $env:PYTHONPATH = "D:\\27painter\\Documents\\swnx-switch\\.tools"
+    $env:PYTHONPATH = "<repo>\\src;<repo>\\.tools"
     python -m pytest tests/test_nx_backend.py -q
 
 or without pytest (the repo's own runner, same tests)::
@@ -646,3 +646,62 @@ def test_live_import_solidworks_step() -> None:
     stats = result.raw.get("import") or {}
     assert stats.get("bodies", 0) >= 1
     assert target.exists() and target.stat().st_size > 0
+
+
+def test_base_hard_failure_path_aware_read_text_pid_sidecar_and_nx_quote() -> None:
+    import math
+    from swnx_switch.backends import base as be_base
+    from swnx_switch.backends.nx import _quote
+
+    # Path echoing _FAIL or FATAL ERROR must NOT trigger false positive.
+    benign_log = (
+        "REQUEST C:\\work\\test_FAIL\\request.json\n"
+        "READ_OPEN D:\\models\\FATAL ERROR\\part.prt\n"
+        "DONE 1.2s\n"
+    )
+    assert be_base._find_hard_failure(benign_log) is None
+    assert be_base._find_hard_failure("STEP_FAIL happened\n") == "_FAIL"
+    assert be_base._find_hard_failure("Traceback (most recent call last)\n") == "Traceback (most recent call last)"
+
+    # Mixed UTF-8 + GBK log lines decode cleanly line by line.
+    folder = _scratch("mixed-log")
+    log_file = folder / "mixed.log"
+    mixed = "hello 世界\n".encode("utf-8") + "中文GBK行\n".encode("gbk")
+    log_file.write_bytes(mixed)
+    decoded = be_base._read_text(log_file)
+    assert "世界" in decoded and "中文GBK行" in decoded
+
+    # DCOM PID sidecar only kills when owned is True.
+    killed: list[int] = []
+    saved_kill = be_base._kill_tree
+    be_base._kill_tree = killed.append
+    try:
+        (folder / "driver-app-pid.json").write_text(json.dumps({"pid": 12345, "owned": False}), encoding="utf-8")
+        be_base._kill_owned_app_pid(folder)
+        assert killed == []
+        (folder / "driver-app-pid.json").write_text(json.dumps({"pid": 54321, "owned": True}), encoding="utf-8")
+        be_base._kill_owned_app_pid(folder)
+        assert killed == [54321]
+    finally:
+        be_base._kill_tree = saved_kill
+
+    assert _quote(r"C:\100%dir\a.prt", for_cmd=True) == '"C:\\100%%dir\\a.prt"'
+    assert _quote(r"C:\100%dir\a.prt", for_cmd=False) == '"C:\\100%dir\\a.prt"'
+
+    # NX driver: chunked _file_stats across 1 MiB boundary + vec3 -0.0/NaN + importer enum.
+    driver = _load_driver()
+    assert driver.vec3([-0.0, 0.0, 2.0]) == [0.0, 0.0, 2.0]
+    assert math.copysign(1.0, driver.vec3([-0.0, 0.0, 2.0])[0]) > 0
+    assert driver.vec3([float("nan"), 0.0, 0.0]) is None
+
+    big_step = folder / "chunk-boundary.stp"
+    prefix = b"A" * ((1 << 20) - 5)
+    big_step.write_bytes(prefix + b"ADVANCED_FACE" + b"Z" * 100 + b"ADVANCED_FACE")
+    stats = driver._file_stats(str(big_step), b"ADVANCED_FACE")
+    assert stats["exists"] is True and stats["marker"] == 2
+
+    class _FakeImporter:
+        class ImportToOption:
+            WorkPart = "IMP_WORK"
+
+    assert driver._import_to_enum_member(None, "WorkPart", importer=_FakeImporter()) == "IMP_WORK"

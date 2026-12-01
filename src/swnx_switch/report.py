@@ -25,15 +25,14 @@ Public API::
 
 from __future__ import annotations
 
-import datetime as _dt
-import json
 import math
 import os
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from .validate import verdict_of
+from . import wire
+from .validate import DEFAULT_LIMITATIONS, _now, _string_list, verdict_of
 
 REPORT_SCHEMA = "swnx.report/1"
 
@@ -58,14 +57,7 @@ _TIMING_LABELS = {
     "validation": "验证",
 }
 
-_REPORT_LIMITATIONS = (
-    "验证基于 IR 中的质量属性 (mass properties)、包围盒 (bounding box)、实体数量与特征树；"
-    "IR 未提供的字段标记为 unavailable，不做推测。",
-    "STEP/Parasolid 交换的是 B-Rep 几何，参数化特征树 (feature tree) 无法保留；"
-    "特征差异仅作信息记录，不参与结论。",
-    "面/边计数 (face/edge counts) 可能因 STEP 导出重排或切分面而变化，仅作信息记录。",
-    "本报告不检查 PMI/标注、装配约束、颜色与外观。",
-)
+_REPORT_LIMITATIONS = DEFAULT_LIMITATIONS
 
 #: Cell caps keep the six-column check table under ~120 terminal columns.
 _COLUMN_CAPS = (26, 14, 14, 13, 15, 11)
@@ -109,8 +101,24 @@ def _as_float(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _fmt(value: Any) -> str:
-    """Compact cell text; numbers keep 6 significant digits."""
+def _md_inline(value: Any) -> str:
+    """Collapse line breaks and control chars so untrusted values stay on one Markdown line."""
+    text = str(value).replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    return "".join(" " if ord(ch) < 32 or ord(ch) == 127 else ch for ch in text).strip()
+
+
+def _md_code(value: Any) -> str:
+    """Safe text inside inline backticks."""
+    return _md_inline(value).replace("`", "'")
+
+
+def _md_cell(value: Any) -> str:
+    """Sanitize a Markdown table cell before width clipping."""
+    return _md_inline(value).replace("|", "/")
+
+
+def _fmt(value: Any, *, precision: int = 7) -> str:
+    """Compact cell text; numbers default to 7 significant digits."""
     if value is None:
         return "-"
     if isinstance(value, bool):
@@ -121,28 +129,30 @@ def _fmt(value: Any) -> str:
             return "-"
         if number == 0:
             return "0"
-        return f"{number:.6g}"
+        return f"{number:.{precision}g}"
     if isinstance(value, str):
         return value
     if isinstance(value, (list, tuple)):
         if value and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value):
-            body = ", ".join(_fmt(item) for item in value)
+            body = ", ".join(_fmt(item, precision=precision) for item in value)
             return _clip(f"({body})", 24)
         return f"{len(value)} 项"
     if isinstance(value, dict):
         if set(value.keys()) <= {"faces", "edges"}:
-            return "/".join(f"{key[0].upper()}{_fmt(value[key])}" for key in ("faces", "edges") if key in value)
+            return "/".join(
+                f"{key[0].upper()}{_fmt(value[key], precision=precision)}" for key in ("faces", "edges") if key in value
+            )
         if set(value.keys()) <= {"count", "names"}:
-            return f"{_fmt(value.get('count'))} 项"
-        return _clip(", ".join(f"{key}={_fmt(item)}" for key, item in value.items()), 24)
+            return f"{_fmt(value.get('count'), precision=precision)} 项"
+        return _clip(", ".join(f"{key}={_fmt(item, precision=precision)}" for key, item in value.items()), 24)
     return str(value)
 
 
-def _fmt_signed(value: Any) -> str:
+def _fmt_signed(value: Any, *, precision: int = 7) -> str:
     number = _as_float(value)
     if number is None:
-        return _fmt(value)
-    return ("+" if number > 0 else "") + _fmt(number)
+        return _fmt(value, precision=precision)
+    return ("+" if number > 0 else "") + _fmt(number, precision=precision)
 
 
 def _fmt_tolerance(check: dict) -> str:
@@ -152,16 +162,6 @@ def _fmt_tolerance(check: dict) -> str:
     unit = str(check.get("unit") or "").strip()
     text = ("±" if _as_float(tolerance) is not None else "") + _fmt(tolerance)
     return f"{text} {unit}".strip()
-
-
-def _now() -> str:
-    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _string_list(value: Any) -> list[str]:
-    if not isinstance(value, (list, tuple)):
-        return []
-    return [str(item) for item in value if str(item).strip()]
 
 
 # --------------------------------------------------------------------------- #
@@ -196,15 +196,23 @@ def _render_table(headers: tuple[str, ...], rows: list[list[str]], caps: tuple[i
 def _check_rows(checks: list[dict]) -> list[list[str]]:
     rows: list[list[str]] = []
     for check in checks:
-        label = str(check.get("label") or check.get("id") or "?")
+        label = _md_cell(check.get("label") or check.get("id") or "?")
+        actual_val = check.get("actual")
+        expected_val = check.get("expected")
+        actual_text = _fmt(actual_val)
+        expected_text = _fmt(expected_val)
+        a_num, e_num = _as_float(actual_val), _as_float(expected_val)
+        if a_num is not None and e_num is not None and a_num != e_num and actual_text == expected_text:
+            actual_text = _fmt(a_num, precision=10)
+            expected_text = _fmt(e_num, precision=10)
         rows.append(
             [
                 label,
-                _fmt(check.get("actual")),
-                _fmt(check.get("expected")),
-                _fmt_signed(check.get("delta")),
-                _fmt_tolerance(check),
-                STATUS_LABELS.get(str(check.get("status")), str(check.get("status"))),
+                _md_cell(actual_text),
+                _md_cell(expected_text),
+                _md_cell(_fmt_signed(check.get("delta"))),
+                _md_cell(_fmt_tolerance(check)),
+                _md_cell(STATUS_LABELS.get(str(check.get("status")), str(check.get("status")))),
             ]
         )
     return rows
@@ -297,7 +305,10 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
     summary = comparison.get("summary") if isinstance(comparison.get("summary"), dict) else {}
 
     raw_verdict = comparison.get("verdict")
-    verdict = raw_verdict if raw_verdict in VERDICT_LABELS else verdict_of(comparison)
+    verdict = verdict_of(comparison)
+    verdict_notes: list[str] = []
+    if raw_verdict in VERDICT_LABELS and raw_verdict != verdict:
+        verdict_notes.append(f"comparison.verdict ({raw_verdict}) 与检查项重算结论 ({verdict}) 不一致，已以重算结论为准")
 
     source_path = _meta_path(meta, ("source_path", "reference_path", "input_path", "source"), source.get("path"))
     target_path = _meta_path(
@@ -325,10 +336,10 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
     finished_at = _meta_first(meta, ("finished_at", "finished"))
     generated_at = comparison.get("generated_at") or meta.get("generated_at") or _now()
 
-    warnings = _string_list(comparison.get("warnings")) + _string_list(meta.get("warnings"))
+    warnings = list(dict.fromkeys(_string_list(comparison.get("warnings")) + _string_list(meta.get("warnings")) + verdict_notes))
     limitations = _string_list(comparison.get("limitations")) + _string_list(meta.get("limitations"))
     if not limitations:
-        limitations = list(_REPORT_LIMITATIONS)
+        limitations = list(DEFAULT_LIMITATIONS)
     limitations = list(dict.fromkeys(limitations))
 
     counts = {status: 0 for status in STATUS_LABELS}
@@ -336,16 +347,27 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
         if check.get("status") in counts:
             counts[check["status"]] += 1
     required_unavailable = [
-        str(check.get("id")) for check in checks if check.get("severity") == "required" and check.get("status") == "unavailable"
+        str(check.get("id", "?"))
+        for check in checks
+        if check.get("severity") == "required" and check.get("status") == "unavailable"
     ]
-    failed = [str(check.get("id")) for check in checks if check.get("status") == "fail"]
+    failed_required = [
+        str(check.get("id", "?"))
+        for check in checks
+        if check.get("status") == "fail" and check.get("severity") != "optional"
+    ]
+    failed_optional = [
+        str(check.get("id", "?"))
+        for check in checks
+        if check.get("status") == "fail" and check.get("severity") == "optional"
+    ]
     warned = [
-        str(check.get("id"))
+        str(check.get("id", "?"))
         for check in checks
         if check.get("status") == "warn" and check.get("severity") in ("required", "optional")
     ]
     informational = [
-        str(check.get("id")) for check in checks if check.get("status") == "warn" and check.get("severity") == "info"
+        str(check.get("id", "?")) for check in checks if check.get("status") == "warn" and check.get("severity") == "info"
     ]
 
     lines: list[str] = []
@@ -354,28 +376,30 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
     lines.append(f"- 结论 (Verdict): **{_verdict_label(verdict)}**")
     basis = summary.get("verdict_basis")
     if basis:
-        lines.append(f"- 结论依据 (Basis): {basis}")
+        lines.append(f"- 结论依据 (Basis): {_md_inline(basis)}")
     lines.append("- 模式 (Mode): 只比较几何与质量属性 (geometry + mass properties)，不比较参数化特征")
     lines.append("")
 
     lines.append("## 概要 (Summary)")
     lines.append("")
-    lines.append(f"- 参考件 (Reference/source): `{source_path}`" if source_path else "- 参考件 (Reference/source): 未提供")
+    lines.append(f"- 参考件 (Reference/source): `{_md_code(source_path)}`" if source_path else "- 参考件 (Reference/source): 未提供")
     if source_sha:
-        lines.append(f"- 参考件 SHA-256: `{source_sha}`")
+        lines.append(f"- 参考件 SHA-256: `{_md_code(source_sha)}`")
     if source_app:
-        lines.append(f"- 参考件应用 (app): {source_app}")
-    lines.append(f"- 转换件 (Candidate/target): `{target_path}`" if target_path else "- 转换件 (Candidate/target): 未提供")
+        lines.append(f"- 参考件应用 (app): {_md_inline(source_app)}")
+    lines.append(f"- 转换件 (Candidate/target): `{_md_code(target_path)}`" if target_path else "- 转换件 (Candidate/target): 未提供")
     if target_sha:
-        lines.append(f"- 转换件 SHA-256: `{target_sha}`")
+        lines.append(f"- 转换件 SHA-256: `{_md_code(target_sha)}`")
     if target_app:
-        lines.append(f"- 转换件应用 (app): {target_app}")
-    lines.append(f"- 转换方式 (Conversion mode): {mode}" if mode else "- 转换方式 (Conversion mode): 未提供 (unknown)")
+        lines.append(f"- 转换件应用 (app): {_md_inline(target_app)}")
+    lines.append(f"- 转换方式 (Conversion mode): {_md_inline(mode)}" if mode else "- 转换方式 (Conversion mode): 未提供 (unknown)")
     if timings:
-        lines.append(f"- 耗时 (Timings): {timings}")
+        lines.append(f"- 耗时 (Timings): {_md_inline(timings)}")
     if started_at or finished_at:
-        lines.append(f"- 起止时间 (Timestamps): {started_at or '-'} -> {finished_at or '-'}")
-    lines.append(f"- 报告生成时间 (Generated at): {generated_at}")
+        lines.append(
+            f"- 起止时间 (Timestamps): {_md_inline(started_at) if started_at else '-'} -> {_md_inline(finished_at) if finished_at else '-'}"
+        )
+    lines.append(f"- 报告生成时间 (Generated at): {_md_inline(generated_at)}")
     lines.append("")
 
     lines.append("## 检查结果 (Checks)")
@@ -392,14 +416,16 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
         f"- 检查总数 (checks): {len(checks)} | 通过 pass: {counts['pass']} | 警告 warn: {counts['warn']}"
         f" | 失败 fail: {counts['fail']} | 不可用 unavailable: {counts['unavailable']}"
     )
-    if failed:
-        lines.append("- 失败项 (failed): " + ", ".join(failed))
+    if failed_required:
+        lines.append("- 必需失败项 (failed): " + ", ".join(_md_inline(item) for item in failed_required))
+    if failed_optional:
+        lines.append("- 可选失败项 (optional failed, 不影响及格线): " + ", ".join(_md_inline(item) for item in failed_optional))
     if required_unavailable:
-        lines.append("- 无法确认的必需项 (required unavailable): " + ", ".join(required_unavailable))
+        lines.append("- 无法确认的必需项 (required unavailable): " + ", ".join(_md_inline(item) for item in required_unavailable))
     if warned:
-        lines.append("- 警告项 (warned): " + ", ".join(warned))
+        lines.append("- 警告项 (warned): " + ", ".join(_md_inline(item) for item in warned))
     if informational:
-        lines.append("- 信息性差异 (informational): " + ", ".join(informational))
+        lines.append("- 信息性差异 (informational): " + ", ".join(_md_inline(item) for item in informational))
     lines.append("")
 
     findings = [check for check in checks if check.get("status") != "pass"]
@@ -409,28 +435,31 @@ def render_markdown(comparison: dict, meta: dict | None = None) -> str:
         lines.append("")
         for check in findings:
             status = str(check.get("status"))
-            label = str(check.get("label") or check.get("id") or "?")
-            lines.append(f"- [{status}] {label} (`{check.get('id')}`): {check.get('detail') or '-'}")
+            tag = "optional-fail" if status == "fail" and check.get("severity") == "optional" else _md_inline(status)
+            label = _md_inline(check.get("label") or check.get("id") or "?")
+            check_id = _md_code(check.get("id") or "?")
+            detail = _md_inline(check.get("detail") or "-")
+            lines.append(f"- [{tag}] {label} (`{check_id}`): {detail}")
         lines.append("")
 
     lines.append("## 警告 (Warnings)")
     lines.append("")
     if warnings:
-        lines.extend(f"- {warning}" for warning in warnings)
+        lines.extend(f"- {_md_inline(warning)}" for warning in warnings)
     else:
         lines.append("- 无 (none)")
     lines.append("")
 
     lines.append("## 限制 (Limitations)")
     lines.append("")
-    lines.extend(f"- {limitation}" for limitation in limitations)
+    lines.extend(f"- {_md_inline(limitation)}" for limitation in limitations)
     lines.append("")
 
     json_path = _meta_first(meta, ("json_path", "report_json", "comparison_json"))
     lines.append("## 机器可读结果 (Machine-readable)")
     lines.append("")
     lines.append(
-        f"- 对比 JSON 报告 (comparison JSON): `{json_path}`"
+        f"- 对比 JSON 报告 (comparison JSON): `{_md_code(json_path)}`"
         if json_path
         else "- 对比 JSON 报告 (comparison JSON): 见同目录 JSON 文件 (same stem, .json)"
     )
@@ -506,9 +535,10 @@ def write_report(
 
     markdown_path.parent.mkdir(parents=True, exist_ok=True)
     json_path.parent.mkdir(parents=True, exist_ok=True)
-    markdown_path.write_text(markdown, encoding="utf-8")
+    markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
     json_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n",
+        wire.dumps(payload, indent=2) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     return {"markdown": markdown_path, "json": json_path}

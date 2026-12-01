@@ -23,11 +23,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from .. import ir
+from .. import __version__, ir, wire
 from ..errors import SwnxError
 from ..jobs import MANAGER
+from ..paths import ensure_outdir
 from ..pipeline import Pipeline, probe_environment, supported_pairs
-from . import wire
 
 MAX_TEXT = 24_000
 
@@ -35,7 +35,7 @@ MAX_TEXT = 24_000
 EXPECTATION = "预期差异：几何 1:1 一致；参数化特征树/草图不保留（跨内核固有限制，不是转换失败）。"
 
 #: Checks worth showing in the slim payload.  Everything else stays on disk.
-KEY_CHECKS = ("units", "body_count", "volume", "surface_area", "bbox_x", "bbox_y", "bbox_z", "centroid")
+KEY_CHECKS = ("units", "body_count", "volume", "surface_area", "bbox_x", "bbox_y", "bbox_z", "centroid", "driver_warnings")
 
 
 # --------------------------------------------------------------------------- #
@@ -75,6 +75,10 @@ _CONVERT_PROPS = {
     "report_dir": {
         "type": "string",
         "description": "报告副本目录；默认写在目标文件旁边（批量场景可集中存放）",
+    },
+    "report_near": {
+        "type": "boolean",
+        "description": "是否在目标文件旁复制 validation 报告副本（默认 true）",
     },
 }
 
@@ -170,18 +174,38 @@ TOOL_NAMES = [tool["name"] for tool in TOOLS]
 # handlers
 # --------------------------------------------------------------------------- #
 def call_tool(name: str, arguments: dict | None = None, *, context: dict | None = None) -> dict:
-    arguments = arguments or {}
     context = context or {}
     try:
+        if arguments is not None and not isinstance(arguments, dict):
+            raise SwnxError("arguments must be a JSON object")
+        args = arguments or {}
         handler = _HANDLERS.get(name)
         if handler is None:
             raise SwnxError(f"unknown tool {name!r}", hint="available: " + ", ".join(TOOL_NAMES))
-        return handler(arguments, context)
+        return handler(args, context)
     except SwnxError as exc:
+        err = exc.as_dict()
         return {
             "ok": False,
-            "text": wire.dumps({"error": exc.as_dict()}, indent=2),
-            "data": {"error": exc.as_dict()},
+            "text": wire.dumps({"error": err}, indent=2),
+            "data": {"error": err},
+            "isError": True,
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        err_obj = SwnxError("invalid tool arguments", detail=f"{type(exc).__name__}: {exc}")
+        err = err_obj.as_dict()
+        return {
+            "ok": False,
+            "text": wire.dumps({"error": err}, indent=2),
+            "data": {"error": err},
+            "isError": True,
+        }
+    except Exception as exc:
+        err = {"code": type(exc).__name__, "message": str(exc)}
+        return {
+            "ok": False,
+            "text": wire.dumps({"error": err}, indent=2),
+            "data": {"error": err},
             "isError": True,
         }
 
@@ -191,7 +215,32 @@ def _pipeline(context: dict) -> Pipeline:
 
 
 def _probe(arguments: dict, context: dict) -> dict:
-    env = probe_environment(deep=bool(arguments.get("deep", False)))
+    deep = bool(arguments.get("deep", False))
+    env = probe_environment(deep=deep)
+    if deep and isinstance(env.get("backends"), list):
+        out_root: Path | None = None
+        for backend in env["backends"]:
+            if not isinstance(backend, dict):
+                continue
+            dp = backend.get("deep_probe")
+            if not isinstance(dp, dict):
+                continue
+            # Handle either direct {payload: ...} or connectivity wrapper {deep_probe: {payload: ...}}.
+            containers = [dp]
+            if isinstance(dp.get("deep_probe"), dict):
+                containers.append(dp["deep_probe"])
+            for container in containers:
+                raw_payload = container.pop("payload", None)
+                if raw_payload is None:
+                    continue
+                container["payload_omitted"] = True
+                try:
+                    out_root = out_root or ensure_outdir(context.get("outdir"))
+                    dump_path = out_root / f"probe-{backend.get('backend', 'cad')}.json"
+                    dump_path.write_text(wire.dumps(raw_payload, indent=2) + "\n", encoding="utf-8", newline="\n")
+                    container["payload_path"] = str(dump_path)
+                except OSError:
+                    pass
     text = wire.dumps(env, indent=2)
     return {"ok": True, "text": _clip(text), "data": wire.sanitize(env)}
 
@@ -205,7 +254,8 @@ def _read(arguments: dict, context: dict) -> dict:
     summary = ir.summarize(doc)
     ir_path = None
     if arguments.get("save_ir", True):
-        ir_path = Path(context.get("outdir") or pipeline.outdir) / f"{path.stem}.ir.json"
+        ext_tag = path.suffix.lstrip(".").lower() or "part"
+        ir_path = Path(context.get("outdir") or pipeline.outdir) / f"{path.stem}.{ext_tag}.ir.json"
         ir.dump(doc, ir_path)
     brief_text = render(doc) if arguments.get("brief", True) else ""
     text = EXPECTATION + "\n\n" + wire.dumps(summary, indent=2)
@@ -217,7 +267,6 @@ def _read(arguments: dict, context: dict) -> dict:
         {
             "summary": summary,
             "ir_path": str(ir_path) if ir_path else None,
-            "brief": brief_text or None,
         }
     )
     return {"ok": True, "text": _clip(text), "data": data}
@@ -236,6 +285,7 @@ def _convert(arguments: dict, context: dict) -> dict:
         keep_app=bool(arguments.get("keep_app", False)),
         preflight=bool(arguments.get("preflight", False)),
         report_dir=arguments.get("report_dir"),
+        report_near=bool(arguments.get("report_near", True)),
     )
     data = _slim_payload(result)
     return {"ok": result.ok, "text": _clip(_convert_text(result, data)), "data": data, "isError": not result.ok}
@@ -253,6 +303,7 @@ def _convert_start(arguments: dict, context: dict) -> dict:
         "keep_app": bool(arguments.get("keep_app", False)),
         "preflight": bool(arguments.get("preflight", False)),
         "report_dir": arguments.get("report_dir"),
+        "report_near": bool(arguments.get("report_near", True)),
     }
 
     def work(progress: Callable[[str, dict], None]) -> dict:
@@ -274,6 +325,11 @@ def _job_status(arguments: dict, context: dict) -> dict:
     job_id = str(arguments["job_id"])
     snapshot = MANAGER.get(job_id)
     if snapshot is None:
+        if MANAGER.was_evicted(job_id):
+            raise SwnxError(
+                f"job id {job_id!r} was evicted after completion",
+                hint="finished jobs are capped in memory; check the conversion output/run_dir under work/.",
+            )
         raise SwnxError(
             f"unknown job id {job_id!r}",
             hint="job ids live in this MCP server process; a server restart forgets them. Check `run_dir` under work/ instead.",
@@ -284,15 +340,18 @@ def _job_status(arguments: dict, context: dict) -> dict:
         + "  stages: "
         + " -> ".join(_stage_label(entry) for entry in snapshot["stages"])
     )
+    job_ok = snapshot["state"] != "failed"
     if snapshot["state"] == "done" and snapshot["result"]:
         text += "\n\n" + _result_short_text(snapshot["result"])
+        if isinstance(snapshot["result"], dict) and "ok" in snapshot["result"]:
+            job_ok = bool(snapshot["result"]["ok"])
     if snapshot["state"] == "failed":
         text += f"\n\nerror: {snapshot['error']}"
     return {
-        "ok": snapshot["state"] != "failed",
+        "ok": job_ok,
         "text": _clip(text),
         "data": wire.sanitize(snapshot),
-        "isError": snapshot["state"] == "failed",
+        "isError": not job_ok,
     }
 
 
@@ -316,7 +375,7 @@ def _part_brief(arguments: dict, context: dict) -> dict:
 
 
 def _routes(arguments: dict, context: dict) -> dict:
-    payload = {"pairs": supported_pairs()}
+    payload = {"version": __version__, "pairs": supported_pairs()}
     return {"ok": True, "text": wire.dumps(payload, indent=2), "data": payload}
 
 
@@ -362,15 +421,19 @@ def _stage_label(entry: dict) -> str:
 def _slim_payload(result) -> dict:
     """The small, stable shape a client needs to decide success and next steps."""
     comparison = result.comparison or {}
+    summary = comparison.get("summary") if isinstance(comparison.get("summary"), dict) else {}
     checks = comparison.get("checks") or []
     key_checks = []
     for check in checks:
-        if check.get("id") not in KEY_CHECKS:
+        cid = check.get("id")
+        non_pass_important = check.get("status") != "pass" and check.get("severity") in ("required", "optional")
+        if cid not in KEY_CHECKS and not non_pass_important:
             continue
         key_checks.append(
             {
-                "id": check.get("id"),
+                "id": cid,
                 "status": check.get("status"),
+                "severity": check.get("severity"),
                 "actual": check.get("actual"),
                 "expected": check.get("expected"),
                 "delta": check.get("delta"),
@@ -381,6 +444,10 @@ def _slim_payload(result) -> dict:
     payload = {
         "ok": result.ok,
         "verdict": result.verdict,
+        "verdict_basis": summary.get("verdict_basis"),
+        "failed": summary.get("failed") or [],
+        "failed_optional": summary.get("failed_optional") or [],
+        "warned": summary.get("warned") or [],
         "mode": f"{result.source_format}->{result.target_format}",
         "target": str(result.target),
         "target_written": result.paths.get("target_written"),
@@ -401,6 +468,8 @@ def _slim_payload(result) -> dict:
 def _convert_text(result, data: dict) -> str:
     lines = [EXPECTATION, ""]
     lines.append(f"结论 verdict: **{data['verdict']}**  ({data['seconds']} s)")
+    if data.get("verdict_basis"):
+        lines.append(f"结论依据 basis: {data['verdict_basis']}")
     if data.get("target"):
         lines.append(f"目标 target: `{data['target']}`")
     written = data.get("target_written")
@@ -424,6 +493,8 @@ def _convert_text(result, data: dict) -> str:
 
 def _result_short_text(data: dict) -> str:
     lines = [f"结论 verdict: **{data.get('verdict')}**  ({data.get('seconds')} s)"]
+    if data.get("verdict_basis"):
+        lines.append(f"结论依据 basis: {data['verdict_basis']}")
     if data.get("target"):
         lines.append(f"目标 target: `{data['target']}`")
     written = data.get("target_written")
@@ -481,7 +552,10 @@ def _fmt(value: Any) -> str:
 def _clip(text: str) -> str:
     if len(text) <= MAX_TEXT:
         return text
-    return text[:MAX_TEXT] + f"\n\n… (truncated, {len(text) - MAX_TEXT} chars omitted)"
+    cut = text.rfind("\n", MAX_TEXT // 2, MAX_TEXT)
+    if cut <= 0:
+        cut = MAX_TEXT
+    return text[:cut] + f"\n\n… (truncated, {len(text) - cut} chars omitted)"
 
 
 __all__ = ["TOOLS", "TOOL_NAMES", "call_tool"]

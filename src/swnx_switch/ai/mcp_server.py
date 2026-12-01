@@ -25,29 +25,46 @@ PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 
+def _configure_stdio_utf8() -> None:
+    """Reconfigure MCP stdio streams to UTF-8 so Chinese/Unicode never fails on Windows."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _log(message: str) -> None:
-    sys.stderr.write(f"[swnx-switch] {message}\n")
-    sys.stderr.flush()
+    try:
+        sys.stderr.write(f"[swnx-switch] {message}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
-def _send(payload: dict) -> None:
-    """Write one protocol line; never emit a bare NaN/Infinity token.
-
-    The host validates tool results with a lossless-JSON parser, and a single
-    non-finite number used to turn a successful conversion into "invalid output"
-    (user report P0-1).  ``wire.dumps`` enforces ``allow_nan=False`` and
-    sanitises as a fallback, so a bad value degrades to ``null`` instead of
-    breaking the call.
-    """
+def _send(payload: Any) -> None:
+    """Write one protocol line; never emit NaN/Infinity or crash on encoding."""
     try:
         line = wire.dumps(payload)
     except Exception:  # pragma: no cover - last-resort guard
+        req_id = payload.get("id") if isinstance(payload, dict) else None
         line = json.dumps(
-            {"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32603, "message": "unserialisable response"}},
-            ensure_ascii=False,
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "unserialisable response"}},
+            ensure_ascii=True,
         )
-    sys.stdout.write(line + "\n")
-    sys.stdout.flush()
+    try:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+    except UnicodeEncodeError:  # pragma: no cover - fallback if stdout couldn't reconfigure
+        try:
+            sys.stdout.buffer.write((line + "\n").encode("utf-8", errors="replace"))
+            sys.stdout.buffer.flush()
+        except Exception:
+            ascii_line = json.dumps(wire.sanitize(payload), ensure_ascii=True, allow_nan=False)
+            sys.stdout.write(ascii_line + "\n")
+            sys.stdout.flush()
 
 
 def _result(request_id: Any, result: dict) -> dict:
@@ -61,10 +78,15 @@ def _error(request_id: Any, code: int, message: str, data: Any = None) -> dict:
     return {"jsonrpc": "2.0", "id": request_id, "error": error}
 
 
-def handle(request: dict, context: dict) -> dict | None:
+def handle(request: Any, context: dict) -> dict | None:
+    if not isinstance(request, dict):
+        return _error(None, -32600, "invalid request: expected JSON object")
     method = request.get("method")
     request_id = request.get("id")
-    params = request.get("params") or {}
+    raw_params = request.get("params")
+    if raw_params is not None and not isinstance(raw_params, dict):
+        return _error(request_id, -32602, "invalid params: expected object")
+    params = raw_params or {}
 
     if method == "initialize":
         requested = params.get("protocolVersion")
@@ -92,8 +114,13 @@ def handle(request: dict, context: dict) -> dict | None:
         return _result(request_id, {"tools": TOOLS})
     if method == "tools/call":
         name = params.get("name")
-        arguments = params.get("arguments") or {}
-        _log(f"tools/call {name} {json.dumps(arguments, ensure_ascii=False)[:200]}")
+        raw_arguments = params.get("arguments")
+        if raw_arguments is not None and not isinstance(raw_arguments, dict):
+            return _error(request_id, -32602, "invalid params: arguments must be an object")
+        arguments = raw_arguments or {}
+        if not isinstance(name, str) or not name.strip():
+            return _error(request_id, -32602, "invalid params: missing tool name")
+        _log(f"tools/call {name} {wire.dumps(arguments)[:200]}")
         outcome = call_tool(name, arguments, context=context)
         content = [{"type": "text", "text": outcome.get("text") or ""}]
         result: dict[str, Any] = {"content": content, "isError": bool(outcome.get("isError"))}
@@ -113,7 +140,17 @@ def handle(request: dict, context: dict) -> dict | None:
     return _error(request_id, -32601, f"method not found: {method}")
 
 
+def _handle_guarded(item: Any, context: dict) -> dict | None:
+    try:
+        return handle(item, context)
+    except Exception as exc:  # a tool bug must not kill the session
+        _log("unhandled exception:\n" + traceback.format_exc())
+        req_id = item.get("id") if isinstance(item, dict) else None
+        return _error(req_id, -32603, f"internal error: {exc}")
+
+
 def serve(*, workdir: str | None = None, outdir: str | None = None) -> int:
+    _configure_stdio_utf8()
     context = {"workdir": workdir, "outdir": outdir}
     _log(f"serving MCP over stdio (version {__version__})")
     for raw in sys.stdin:
@@ -126,15 +163,17 @@ def serve(*, workdir: str | None = None, outdir: str | None = None) -> int:
             _send(_error(None, -32700, f"parse error: {exc}"))
             continue
         if isinstance(payload, list):
-            replies = [reply for reply in (handle(item, context) for item in payload) if reply]
+            if not payload:
+                _send(_error(None, -32600, "invalid request: empty batch"))
+                continue
+            replies = [reply for reply in (_handle_guarded(item, context) for item in payload) if reply]
             if replies:
                 _send(replies)
             continue
-        try:
-            reply = handle(payload, context)
-        except Exception as exc:  # a tool bug must not kill the session
-            _log("unhandled exception:\n" + traceback.format_exc())
-            reply = _error(payload.get("id"), -32603, f"internal error: {exc}")
+        if not isinstance(payload, dict):
+            _send(_error(None, -32600, "invalid request: expected JSON object or array"))
+            continue
+        reply = _handle_guarded(payload, context)
         if reply:
             _send(reply)
     _log("stdin closed, exiting")

@@ -7,11 +7,10 @@ human can reproduce by hand — which is the only way to debug a converter.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
-from . import __version__, ir
+from . import __version__, ir, wire
 from .errors import EnvironmentError_, SwnxError
 from .pipeline import Pipeline, probe_environment, supported_pairs
 
@@ -20,9 +19,20 @@ EXIT_FAIL = 1
 EXIT_ENV = 2
 
 
+def _configure_stdio_utf8() -> None:
+    """Force UTF-8 on stdio so Chinese text and symbols (mm³/mm²) never crash under GBK."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def _print_json(payload: dict) -> None:
-    json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
-    sys.stdout.write("\n")
+    sys.stdout.write(wire.dumps(payload, indent=2) + "\n")
+
 
 TOLERANCE_ALIASES = {
     "volume": "volume_rel",
@@ -46,9 +56,10 @@ def _parse_tolerances(pairs: list[str] | None) -> dict | None:
     """
     if not pairs:
         return None
-    from .validate import DEFAULT_TOLERANCES  # noqa: PLC0415 - optional layer
+    from .validate import DEFAULT_TOLERANCES, TOLERANCE_ALIASES as VALIDATE_ALIASES  # noqa: PLC0415
 
-    allowed = set(DEFAULT_TOLERANCES) | set(TOLERANCE_ALIASES)
+    merged_aliases = {**VALIDATE_ALIASES, **TOLERANCE_ALIASES}
+    allowed = set(DEFAULT_TOLERANCES) | set(merged_aliases)
     out: dict = {}
     for item in pairs:
         if "=" not in item:
@@ -61,7 +72,7 @@ def _parse_tolerances(pairs: list[str] | None) -> dict | None:
         if key not in allowed:
             raise SwnxError(f"unknown tolerance key {key!r}", hint="keys: " + ", ".join(sorted(TOLERANCE_ALIASES)))
         try:
-            out[TOLERANCE_ALIASES.get(key, key)] = float(value)
+            out[merged_aliases.get(key, key)] = float(value)
         except ValueError as exc:
             raise SwnxError(f"tolerance {key} is not a number: {value!r}") from exc
     return out
@@ -148,6 +159,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
         keep_app=bool(getattr(args, "keep_app", False)),
         preflight=bool(getattr(args, "preflight", False)),
         report_dir=getattr(args, "report_dir", None),
+        report_near=not bool(getattr(args, "no_report_near", False)),
         progress=progress,
     )
     payload = result.summary()
@@ -180,7 +192,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
             print(f"  报告 report  {result.paths['report_json']}")
         if result.error:
             print(f"  error: {result.error}")
-    return EXIT_OK if result.ok else EXIT_FAIL
+    return EXIT_OK if (result.ok and result.verdict in ("pass", "warn")) else EXIT_FAIL
 
 
 def cmd_compare(args: argparse.Namespace) -> int:
@@ -203,10 +215,13 @@ def cmd_brief(args: argparse.Namespace) -> int:
     doc = ir.load(args.ir)
     text = render(doc)
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        Path(args.out).write_text(text, encoding="utf-8", newline="\n")
         print(f"written: {args.out}")
     else:
-        print(text)
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            sys.stdout.buffer.write((text + "\n").encode("utf-8", errors="replace"))
     return EXIT_OK
 
 
@@ -318,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_convert.add_argument("--force", action="store_true", help="覆盖已存在的目标文件")
     p_convert.add_argument("--no-report", action="store_true", help="不生成 Markdown 报告")
     p_convert.add_argument("--report-dir", help="报告副本目录（默认放目标文件旁边）")
+    p_convert.add_argument("--no-report-near", action="store_true", help="不在目标文件旁复制 validation 报告")
     p_convert.add_argument("--drop-intermediate", action="store_true", help="转换成功后删除中间 STEP/Parasolid")
     p_convert.add_argument("--tolerance", action="append", metavar="KEY=VALUE", help="覆盖容差，如 --tolerance volume=2e-3")
     p_convert.add_argument("--keep-app", action="store_true", help="转换结束后保持 SolidWorks 运行，供下一次转换复用（避免反复冷启动）")
@@ -349,21 +365,35 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_stdio_utf8()
     parser = build_parser()
     args = parser.parse_args(argv)
+    wants_json = bool(getattr(args, "json", False))
     try:
         return int(args.func(args) or 0)
     except EnvironmentError_ as exc:
-        print(f"environment error: {exc.message}", file=sys.stderr)
-        if exc.hint:
-            print(f"hint: {exc.hint}", file=sys.stderr)
+        if wants_json:
+            _print_json({"ok": False, "code": exc.code, "error": exc.message, "detail": exc.detail, "hint": exc.hint})
+        else:
+            print(f"environment error: {exc.message}", file=sys.stderr)
+            if exc.hint:
+                print(f"hint: {exc.hint}", file=sys.stderr)
         return EXIT_ENV
     except SwnxError as exc:
-        print(f"{exc.code}: {exc.message}", file=sys.stderr)
-        if exc.detail:
-            print(f"detail: {exc.detail}", file=sys.stderr)
-        if exc.hint:
-            print(f"hint: {exc.hint}", file=sys.stderr)
+        if wants_json:
+            _print_json({"ok": False, "code": exc.code, "error": exc.message, "detail": exc.detail, "hint": exc.hint})
+        else:
+            print(f"{exc.code}: {exc.message}", file=sys.stderr)
+            if exc.detail:
+                print(f"detail: {exc.detail}", file=sys.stderr)
+            if exc.hint:
+                print(f"hint: {exc.hint}", file=sys.stderr)
+        return EXIT_FAIL
+    except Exception as exc:
+        if wants_json:
+            _print_json({"ok": False, "code": type(exc).__name__, "error": str(exc)})
+        else:
+            print(f"unexpected error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_FAIL
 
 

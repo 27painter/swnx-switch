@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import time
@@ -43,6 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import wire
 from ..errors import BackendError, BackendTimeout, EnvironmentError_, UnsupportedFormat
 
 NATIVE_FORMATS = {
@@ -183,25 +184,40 @@ class Backend(ABC):
         return env
 
     def capabilities(self) -> dict:
+        avail = self.available()
         return {
             "backend": self.name,
             "app": self.app,
-            "app_version": self.app_version() if self.available() else None,
-            "available": self.available(),
+            "app_version": self.app_version() if avail else None,
+            "available": avail,
+            "installed": avail,
+            "reachable": None,
+            "launchable": None,
             "native_formats": list(self.supports_native),
             "import_formats": list(self.supports_import),
         }
 
     # -- shared runner ----------------------------------------------------- #
-    def run(self, job: Job, *, workdir: Path, timeout: float = 600.0) -> JobResult:
+    def run(
+        self,
+        job: Job,
+        *,
+        workdir: Path,
+        timeout: float = 600.0,
+        lockdir: str | os.PathLike | None = None,
+        lock_timeout: float | None = None,
+    ) -> JobResult:
         """Run one job in a driver subprocess, serialised per backend.
 
         The lock is taken around the whole spawn-and-wait: two agents driving NX
         at once is one licence seat and two batch sessions fighting over it.
         """
         from ..lock import backend_lock  # noqa: PLC0415 - keeps base import light
+        from ..paths import ensure_lockdir  # noqa: PLC0415
 
-        with backend_lock(self.name, workdir=workdir):
+        resolved_lockdir = ensure_lockdir(lockdir)
+        wait_timeout = float(timeout) if lock_timeout is None else float(lock_timeout)
+        with backend_lock(self.name, lockdir=resolved_lockdir, timeout=wait_timeout):
             return self._run_locked(job, workdir=Path(workdir), timeout=timeout)
 
     def _run_locked(self, job: Job, *, workdir: Path, timeout: float = 600.0) -> JobResult:
@@ -212,7 +228,7 @@ class Backend(ABC):
         request = workdir / f"request-{stem}.json"
         result = workdir / f"result-{stem}.json"
         log = workdir / f"log-{stem}.txt"
-        request.write_text(json.dumps(job.as_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        request.write_text(wire.dumps(job.as_dict(), indent=2), encoding="utf-8", newline="\n")
 
         command = self._command(request, workdir)
         env = self._env(workdir)
@@ -242,13 +258,14 @@ class Backend(ABC):
             except OSError as exc:
                 raise EnvironmentError_(
                     f"cannot start the {self.name} driver",
-                    detail=f"{command[0]}: {exc}",
+                    detail=f"{command[0] if isinstance(command, (list, tuple)) else command}: {exc}",
                 ) from exc
             try:
                 exit_code = process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
                 _kill_tree(process.pid)
+                _kill_owned_app_pid(workdir)
                 try:
                     exit_code = process.wait(timeout=15)
                 except subprocess.TimeoutExpired:  # pragma: no cover - stubborn child
@@ -259,11 +276,15 @@ class Backend(ABC):
         payload: dict[str, Any] = {}
         if result.exists():
             try:
-                payload = json.loads(result.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as exc:
+                loaded = json.loads(result.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    payload = wire.sanitize(loaded)
+                else:
+                    payload = {"ok": False, "error": f"driver result must be a JSON object, got {type(loaded).__name__}"}
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
                 payload = {"ok": False, "error": f"driver wrote invalid result JSON: {exc}"}
 
-        if timed_out:
+        if timed_out and not payload.get("ok"):
             raise BackendTimeout(
                 f"{self.name} {job.kind} timed out after {timeout:.0f}s",
                 detail=_tail(log_text),
@@ -284,12 +305,15 @@ class Backend(ABC):
 
         ok = bool(payload.get("ok"))
         error = payload.get("error")
-        if ok:
-            for token_ in HARD_FAILURES:
-                if token_ in log_text and not payload.get("allow_failure_tokens"):
-                    ok = False
-                    error = f"driver log contains {token_!r}"
-                    break
+        if ok and not payload.get("allow_failure_tokens"):
+            hit = _find_hard_failure(log_text)
+            if hit is not None:
+                ok = False
+                error = f"driver log contains {hit!r}"
+
+        warnings = [str(w) for w in payload.get("warnings") or []]
+        if timed_out and ok:
+            warnings.append("driver wrote a valid result right at the timeout boundary")
 
         job_result = JobResult(
             ok=ok,
@@ -299,7 +323,7 @@ class Backend(ABC):
             app_version=str(payload.get("app_version", self.app_version())),
             outputs=[str(p) for p in payload.get("outputs") or []],
             ir=payload.get("ir"),
-            warnings=[str(w) for w in payload.get("warnings") or []],
+            warnings=warnings,
             error=None if ok else (error or _tail(log_text) or "unknown driver error"),
             duration_s=duration,
             log=str(log),
@@ -351,18 +375,58 @@ class BackendRegistry:
 # --------------------------------------------------------------------------- #
 # shared helpers
 # --------------------------------------------------------------------------- #
+_PATH_ECHO_PREFIXES = ("REQUEST ", "WORKDIR ", "READ_OPEN ", "IMPORT_OPEN ", "INPUT ", "OUTPUT ")
+_FAIL_TOKEN_RE = re.compile(r"(?:^|[\s\[])[A-Z0-9]+_FAIL\b")
+
+
+def _find_hard_failure(log_text: str) -> str | None:
+    """Scan log lines for genuine fatal tokens, ignoring echoed file paths."""
+    for raw_line in log_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(_PATH_ECHO_PREFIXES):
+            continue
+        for token_ in HARD_FAILURES:
+            if token_ == "_FAIL":
+                if _FAIL_TOKEN_RE.search(stripped):
+                    return token_
+            elif token_ in stripped:
+                return token_
+    return None
+
+
+def _kill_owned_app_pid(workdir: Path) -> None:
+    """Kill an owned DCOM CAD process on subprocess timeout (never unowned sessions)."""
+    sidecar = workdir / "driver-app-pid.json"
+    if not sidecar.exists():
+        return
+    try:
+        info = json.loads(sidecar.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if isinstance(info, dict) and info.get("owned") is True:
+        pid = info.get("pid")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+            _kill_tree(pid)
+
+
+def _decode_line(raw: bytes) -> str:
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _read_text(path: Path, limit: int = 400_000) -> str:
     if not path.exists():
         return ""
     data = path.read_bytes()
     if len(data) > limit:
         data = data[-limit:]
-    for encoding in ("utf-8", "gbk"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("utf-8", errors="replace")
+    return "\n".join(_decode_line(line) for line in data.splitlines())
 
 
 def _tail(text: str, lines: int = 12) -> str:
@@ -391,7 +455,3 @@ def require_pywin32() -> None:
             detail=str(exc),
             hint="python -m pip install pywin32",
         ) from exc
-
-
-def which_python() -> str:
-    return sys.executable or shutil.which("python") or "python"

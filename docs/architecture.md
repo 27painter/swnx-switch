@@ -28,15 +28,16 @@ Parasolid `.x_t` 是 B-Rep 保真的兜底路线。
 ┌────────────────────────────────────────────────────────────────────┐
 │ 消费者                                                              │
 │   CLI (swnx-switch convert/read/compare/brief)                      │
-│   MCP stdio server  → swnx_probe / swnx_read_part / swnx_convert_part│
+│   MCP stdio server  → 8 个工具 (含 convert_start / job_status 等)     │
 │   DSH 插件 (plugin/)  → 把上面这条注册成一行 MCP                     │
 └───────────────┬────────────────────────────────────────────────────┘
                 │
 ┌───────────────▼────────────────────────────────────────────────────┐
 │ pipeline.py  转换编排：读源件 → 导出 → 导入 → 读目标件 → 校验 → 报告  │
-│ validate.py  容差对比（纯 stdlib，不需要 CAD）                        │
-│ report.py    Markdown/JSON 报告                                      │
+│ validate.py  16 项容差对比（纯 stdlib，不需要 CAD）                   │
+│ report.py    中文 Markdown/JSON 报告                                 │
 │ ir.py        中性文档模型 + 构造器 + schema 校验                      │
+│ wire.py      严格 JSON 出口清洗（NaN/Inf/-0.0/超范围整数/孤立代理）    │
 └───────────────┬────────────────────────────────────────────────────┘
                 │  Job(JSON) → 子进程 → JobResult(JSON)
 ┌───────────────▼────────────────────────────────────────────────────┐
@@ -59,8 +60,8 @@ Parasolid `.x_t` 是 B-Rep 保真的兜底路线。
 3. **可调试**。请求、日志、结果都留在磁盘上，AI 和人看到的是同一份证据。
 
 判定规则（和 `dsh-nx` 一致）：**不看退出码**。NX 批处理正常结束会返回 `0xC0000409`，
-journal 吞掉异常时退出码仍是 0。所以结论来自结果文件 `ok` + 日志里的硬失败 token
-（`General Fault Exception` / `FATAL ERROR` / `_FAIL` / `Traceback ...`）。
+journal 吞掉异常时退出码仍是 0。所以结论来自结果文件 `ok`（支持 UTF-8 BOM + lossless 清洗）与
+按行扫描且忽略路径回显的日志硬失败 token（`General Fault Exception` / `FATAL ERROR` / `_FAIL` / `Traceback ...`）。
 
 ## 5. 中性模型（IR）：`swnx.ir/1`
 
@@ -90,14 +91,17 @@ NX 按零件单位 mm。IR 里出现 `units: "m"` 会被 schema 校验直接拒�
 ```
 
 - `mode=auto`：先 STEP AP242，失败（导出 0 实体 / 导入 0 体）再 Parasolid。
-- 校验项：体数、体积（相对 1e-3）、表面积（2e-3）、包围盒（0.05 mm / 1e-3）、质心（0.05 mm）、
-  质量/密度一致性；面对数变化只作为 info（STEP 允许重排面），特征树丢失明确列为 informational。
-- 结论：`pass` / `warn` / `fail` / `unverified`（源是中间格式、没有独立参照时）。
+- 校验项（共 16 项）：IR 结构 `ir_schema`（required）、单位 `units`（required，未声明标 `unavailable`→`fail`）、
+  体数（required）、体积（required，相对 1e-3）、表面积（required，相对 2e-3）、包围盒每轴（required，0.05 mm / 1e-3）、
+  包围盒角点/质心/质量/密度/质量-密度一致性（optional）、面/边计数（info）、特征树差异（info）、
+  驱动致命警告 `driver_warnings`（required）。
+- 结论：`pass` / `warn` / `fail` / `unverified`（仅校验器缺失时）。
 
 ## 7. 串行化
 
-NX 一个许可证席位、SolidWorks 一个 COM 会话。`lock.py` 用 `msvcrt.locking` 在
-`work/.lock-<backend>` 上加跨进程锁：CLI、MCP 工具、多 agent 同时调用时排队而不是互相踩。
+NX 一个许可证席位、SolidWorks 一个 COM 会话。`lock.py` 用 `msvcrt.locking` 加进程内互斥锁与跨进程文件锁：
+锁目录由 `ensure_lockdir()` 统一解析（`$SWNX_LOCKDIR` → `%LOCALAPPDATA%\swnx-switch\locks` → `work/.locks` → 系统临时目录），
+独立于每次转换自己的运行子目录，确保 CLI、MCP 工具、多 agent 并发调用真正互斥排队而不是互相踩。
 进程崩溃时内核自动释放，不会留死锁。
 
 ## 8. 扩展一个新 CAD

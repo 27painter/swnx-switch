@@ -91,6 +91,29 @@ def test_unknown_method_and_unknown_tool_do_not_kill_the_server() -> None:
     assert by_id[4]["result"] == {}
 
 
+def test_batch_exception_isolation_empty_batch_and_invalid_params() -> None:
+    replies = _run(
+        [
+            [],
+            "not-an-object",
+            {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": "bad"},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "swnx_list_routes", "arguments": "bad"}},
+            [
+                {"jsonrpc": "2.0", "id": 20, "method": "ping", "params": {}},
+                {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": "not-dict"},
+            ],
+        ]
+    )
+    assert replies[0]["error"]["code"] == -32600
+    assert replies[1]["error"]["code"] == -32600
+    assert replies[2]["error"]["code"] == -32602
+    assert replies[3]["error"]["code"] == -32602
+    batch = replies[4]
+    assert isinstance(batch, list) and len(batch) == 2
+    assert batch[0]["result"] == {}
+    assert batch[1]["error"]["code"] == -32602
+
+
 if __name__ == "__main__":  # pragma: no cover
     failures = 0
     for name, func in sorted(globals().items()):

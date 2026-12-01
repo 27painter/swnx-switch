@@ -961,6 +961,135 @@ def test_driver_process_list_log_wording() -> None:
     assert "unavailable" not in wording
 
 
+def test_driver_enumerate_failure_returns_none_and_error() -> None:
+    """P0-4: process enumeration errors must yield (None, error), never an empty PID set."""
+    from types import SimpleNamespace
+
+    saved_run = DRIVER.subprocess.run
+    try:
+        def _raise_os(*_args, **_kwargs):
+            raise OSError("cannot spawn tasklist")
+
+        DRIVER.subprocess.run = _raise_os
+        pids, err = DRIVER._enumerate_sldworks_processes()
+        assert pids is None and err and "OSError" in err
+        assert DRIVER._format_process_list(pids, err).startswith("unknown (enumerate failed:")
+
+        DRIVER.subprocess.run = lambda *_a, **_kw: SimpleNamespace(
+            returncode=5, stdout="", stderr="Access is denied"
+        )
+        pids, err = DRIVER._enumerate_sldworks_processes()
+        assert pids is None and err and "tasklist exit 5" in err
+        assert DRIVER._format_process_list(pids, err).startswith("unknown (enumerate failed:")
+
+        DRIVER.subprocess.run = lambda *_a, **_kw: SimpleNamespace(
+            returncode=0, stdout="ERROR: 拒绝访问\n", stderr=""
+        )
+        pids, err = DRIVER._enumerate_sldworks_processes()
+        assert pids is None and err and "access denied" in err
+        assert DRIVER._format_process_list(pids, err).startswith("unknown (enumerate failed:")
+
+        DRIVER.subprocess.run = lambda *_a, **_kw: SimpleNamespace(
+            returncode=0, stdout='"SLDWORKS.exe","1234","Console","1","100 K"\n', stderr=""
+        )
+        pids, err = DRIVER._enumerate_sldworks_processes()
+        assert pids == {1234} and err is None
+    finally:
+        DRIVER.subprocess.run = saved_run
+
+
+class _FakeSwApp:
+    def __init__(self) -> None:
+        self.close_all_calls = 0
+        self.exit_calls = 0
+        self.Visible = True
+
+    def CloseAllDocuments(self, include_unsaved: bool) -> bool:  # noqa: N802
+        self.close_all_calls += 1
+        return True
+
+    def ExitApp(self) -> None:  # noqa: N802
+        self.exit_calls += 1
+
+    def GetDocumentCount(self) -> int:  # noqa: N802
+        return 0
+
+    def RevisionNumber(self) -> str:  # noqa: N802
+        return "33.5.0"
+
+    def GetBuildNumbers2(self):  # noqa: N802
+        return None
+
+
+def test_driver_dispatch_ownership_refused_when_enumeration_fails() -> None:
+    """P0-4: if process enumeration failed before DispatchEx, never claim ownership or ExitApp."""
+    with scratch("test_driver_ownership_refused") as tmp:
+        saved_log = DRIVER._LOG_PATH
+        DRIVER._LOG_PATH = str(tmp / "driver.log")
+        try:
+            for before, enum_err, pid in (
+                (None, "access denied while listing processes", 4321),
+                (set(), "tasklist exit 1", 4321),
+                (set(), None, 0),
+            ):
+                fake_sw = _FakeSwApp()
+                session = DRIVER.SolidWorksSession({})
+                session.sw = fake_sw
+                session._dispatch_created = True
+                session.pid = pid
+                session._finish_connect(before, enum_error=enum_err)
+                assert session.owned is False
+                assert session.connectivity["pid_unknown"] is True
+                assert session.exit_plan()["quit_app"] is False
+                session.__exit__(None, None, None)
+                assert fake_sw.close_all_calls == 0
+                assert fake_sw.exit_calls == 0
+        finally:
+            DRIVER._LOG_PATH = saved_log
+
+
+def test_driver_ownership_positive_and_preexisting_cases() -> None:
+    """P0-4: claim ownership only with hard PID proof; never claim pre-existing user instances."""
+    with scratch("test_driver_ownership_cases") as tmp:
+        saved_log = DRIVER._LOG_PATH
+        DRIVER._LOG_PATH = str(tmp / "driver.log")
+        try:
+            # 1. DispatchEx started a brand-new pid not in before
+            s1 = DRIVER.SolidWorksSession({})
+            s1.sw = _FakeSwApp()
+            s1._dispatch_created = True
+            s1.pid = 5678
+            s1._finish_connect({1234}, enum_error=None)
+            assert s1.owned is True
+            assert s1.connectivity["pid_unknown"] is False
+
+            # 2. DispatchEx handed us a pre-existing user pid
+            s2 = DRIVER.SolidWorksSession({})
+            s2.sw = _FakeSwApp()
+            s2._dispatch_created = True
+            s2.pid = 1234
+            s2._finish_connect({1234}, enum_error=None)
+            assert s2.owned is False
+
+            # 3. Direct launcher PID matches COM GetProcessID even when tasklist failed
+            s3 = DRIVER.SolidWorksSession({})
+            s3.sw = _FakeSwApp()
+            s3._launch_pid = 9999
+            s3.pid = 9999
+            s3._finish_connect(None, enum_error="access denied")
+            assert s3.owned is True
+
+            # 4. Direct launcher PID does not match COM GetProcessID -> belongs to user
+            s4 = DRIVER.SolidWorksSession({})
+            s4.sw = _FakeSwApp()
+            s4._launch_pid = 9999
+            s4.pid = 1234
+            s4._finish_connect(None, enum_error="access denied")
+            assert s4.owned is False
+        finally:
+            DRIVER._LOG_PATH = saved_log
+
+
 def test_driver_failure_hint_includes_log_tail() -> None:
     """P0-2: the failure hint carries the last 20 job-log lines, not just a slogan."""
     with scratch("test_driver_failure_hint") as tmp:
@@ -1201,6 +1330,78 @@ def _run_cli(argv: list[str]) -> int:
         os.environ["SWNX_SW_PART"] = args.part
         pytest_args += ["-s", "-k", "live"]
     return pytest.main(pytest_args)
+
+
+def test_sw_driver_round_vec_build_numbers_owned_visible_and_preexisting_docs() -> None:
+    import math
+    from types import SimpleNamespace
+
+    # 1) _round_vec guards None/NaN and folds -0.0 -> 0.0
+    assert DRIVER._round_vec([None, 1.0, 2.0]) is None
+    assert DRIVER._round_vec([float("nan"), 1.0, 2.0]) is None
+    cleaned = DRIVER._round_vec([-0.0, 0.0, 1.5])
+    assert cleaned == [0.0, 0.0, 1.5]
+    assert math.copysign(1.0, cleaned[0]) > 0
+
+    # 2) COM_ERROR_NAMES includes common automation HRESULTs
+    assert -2147352567 in DRIVER.COM_ERROR_NAMES
+    assert -2147467259 in DRIVER.COM_ERROR_NAMES
+
+    # 3) GetBuildNumbers2 ignores bool, Visible stays untouched when owned=False, track deduplicates,
+    #    and pre-existing user docs are not closed when not owned.
+    closed_titles: list[str] = []
+
+    class _FakeDoc:
+        def __init__(self, title: str) -> None:
+            self._title = title
+
+        def GetTitle(self) -> str:
+            return self._title
+
+    existing_doc = _FakeDoc("user_open.SLDPRT")
+
+    class _FakeSW:
+        def __init__(self) -> None:
+            self.Visible = True
+
+        def RevisionNumber(self) -> str:
+            return "33.5.0"
+
+        def GetBuildNumbers2(self):
+            return [33, True, 5, 53]
+
+        def GetOpenDocumentByName(self, _target: str):
+            return existing_doc
+
+        def CloseDoc(self, title: str) -> bool:
+            closed_titles.append(title)
+            return True
+
+        def GetDocumentCount(self) -> int:
+            return 1
+
+    fake_sw = _FakeSW()
+    session = DRIVER.SolidWorksSession({})
+    session.sw = fake_sw
+    session.pid = 777
+    session._dispatch_created = False
+    session.attached = True
+    session._finish_connect(before={777}, enum_error=None)
+    assert session.owned is False
+    assert session.build_numbers == [33, 5, 53]
+    assert fake_sw.Visible is True  # unowned instance must NEVER have Visible overwritten
+
+    with scratch("test_sw_preexisting_doc") as tmp:
+        part_file = tmp / "user_open.SLDPRT"
+        part_file.write_bytes(b"dummy")
+        got = session.open_native(part_file)
+        assert got is existing_doc
+        session.track(got)
+        session.track(got)
+        session.track(_FakeDoc("user_open.SLDPRT"))
+        assert len(session.opened) == 1  # track() deduplicates
+        session._close_documents()
+        assert closed_titles == []  # pre-existing unowned doc was NOT closed!
 
 
 if __name__ == "__main__":

@@ -120,7 +120,6 @@ SW_OPEN_SILENT = 1  # swOpenDocOptions_e.swOpenDocOptions_Silent
 SW_OPEN_READONLY = 2  # swOpenDocOptions_e.swOpenDocOptions_ReadOnly
 SW_BODY_ALL = -1  # swBodyType_e.swAllBodies
 SW_BODY_SOLID = 0  # swBodyType_e.swSolidBody
-SW_EXPORT_PDF_DATA = 1
 SW_SAVE_AS_SILENT = 1  # swSaveAsOptions_e.swSaveAsOptions_Silent
 SW_SAVE_AS_CURRENT_VERSION = 0
 
@@ -157,8 +156,6 @@ SURFACE_KINDS = {
 # swDimensionType_e -> how to interpret IDimension.SystemValue (SI units)
 DIMENSION_LINEAR = {2, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15}
 DIMENSION_ANGULAR = {3, 16}
-
-HARD_FAILURE_TOKENS = ()  # the caller (base.HARD_FAILURES) does the judging
 
 _MISSING = object()
 _LOG_PATH = os.environ.get("SWNX_LOG")
@@ -227,8 +224,36 @@ def _write_result(payload: dict, path: Path | None = None) -> Path:
     if target is None:
         raise DriverError("SWNX_RESULT is not set; cannot hand the result back to the caller")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return target
+
+
+def _app_pid_sidecar_path() -> Path | None:
+    workdir = os.environ.get("SWNX_WORKDIR")
+    if not workdir:
+        return None
+    return Path(workdir) / "driver-app-pid.json"
+
+
+def _write_app_pid_sidecar(pid: int) -> None:
+    sidecar = _app_pid_sidecar_path()
+    if sidecar is None or pid <= 0:
+        return
+    try:
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        sidecar.write_text(json.dumps({"pid": int(pid), "owned": True}) + "\n", encoding="utf-8", newline="\n")
+    except OSError:
+        pass
+
+
+def _clear_app_pid_sidecar() -> None:
+    sidecar = _app_pid_sidecar_path()
+    if sidecar is None:
+        return
+    try:
+        sidecar.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -365,8 +390,14 @@ COM_ERROR_NAMES = {
     **TRANSIENT_COM_ERRORS,
     -2147221164: "REGDB_E_CLASSNOTREG (0x80040154)",
     -2147221008: "CO_E_NOTINITIALIZED (0x800401F0)",
+    -2147221005: "CO_E_CLASSSTRING (0x800401F3)",
     -2147023170: "RPC_S_CALL_FAILED (0x800706BE)",
     -2147023174: "RPC_S_SERVER_UNAVAILABLE (0x800706BA)",
+    -2147024891: "E_ACCESSDENIED (0x80070005)",
+    -2147352573: "DISP_E_MEMBERNOTFOUND (0x80020003)",
+    -2147352567: "DISP_E_EXCEPTION (0x80020009)",
+    -2147467262: "E_NOINTERFACE (0x80004002)",
+    -2147467259: "E_FAIL (0x80004005)",
     -2147418113: "E_UNEXPECTED (0x8000FFFF)",
 }
 
@@ -583,10 +614,28 @@ def mm3_from_m3(value: Any) -> float | None:
     return None if raw is None else round(raw * 1_000_000_000.0, 6)
 
 
-def _round_vec(values: Any, digits: int = 6) -> list[float] | None:
+def _clean_float(value: Any, *, scale: float = 1.0, digits: int | None = None) -> float | None:
+    raw = _f(value)
+    if raw is None or not math.isfinite(raw):
+        return None
+    scaled = raw * scale
+    if not math.isfinite(scaled):
+        return None
+    if digits is not None:
+        scaled = round(scaled, digits)
+    return 0.0 if scaled == 0.0 else scaled
+
+
+def _round_vec(values: Any, digits: int = 6, *, scale: float = 1.0) -> list[float] | None:
     if not isinstance(values, (list, tuple)) or len(values) < 3:
         return None
-    return [round(float(value), digits) for value in values[:3]]
+    out: list[float] = []
+    for value in values[:3]:
+        cleaned = _clean_float(value, scale=scale, digits=digits)
+        if cleaned is None:
+            return None
+        out.append(cleaned)
+    return out
 
 
 def _source_format(path: str | os.PathLike) -> str:
@@ -594,7 +643,7 @@ def _source_format(path: str | os.PathLike) -> str:
     return {".sldprt": "sldprt", ".sldasm": "sldasm", ".slddrw": "slddrw"}.get(suffix, suffix.lstrip(".") or "unknown")
 
 
-def _enumerate_sldworks_processes() -> tuple[set[int], str | None]:
+def _enumerate_sldworks_processes() -> tuple[set[int] | None, str | None]:
     """PIDs of running SLDWORKS.exe processes plus the enumeration error (if any).
 
     ``tasklist`` is the only listing mechanism that works both under a restricted
@@ -612,13 +661,13 @@ def _enumerate_sldworks_processes() -> tuple[set[int], str | None]:
             timeout=20,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return set(), f"{type(exc).__name__}: {exc}"
+        return None, f"{type(exc).__name__}: {exc}"
     text = completed.stdout or ""
     if completed.returncode != 0:
         detail = (text or completed.stderr or "").strip().replace("\n", " ")
-        return set(), f"tasklist exit {completed.returncode}: {detail[:200] or 'no output'}"
+        return None, f"tasklist exit {completed.returncode}: {detail[:200] or 'no output'}"
     if "Access denied" in text or "拒绝访问" in text:
-        return set(), "access denied while listing processes"
+        return None, "access denied while listing processes"
     pids: set[int] = set()
     for line in text.splitlines():
         cells = [cell.strip().strip('"') for cell in line.split('","')]
@@ -643,7 +692,7 @@ def _format_process_list(pids: set[int] | None, error: str | None = None) -> str
     was not running" when it really meant "the process list could not be read"
     (report P1-4).  These three shapes cannot be misread.
     """
-    if pids is None:
+    if pids is None or error is not None:
         return f"unknown (enumerate failed: {error or 'no detail'})"
     return "[" + ", ".join(str(pid) for pid in sorted(pids)) + "]"
 
@@ -707,7 +756,7 @@ def _sldworks_process_details() -> dict:
 
     # pywin32 enumeration failed: keep the pid evidence we can still get.
     pids, error = _enumerate_sldworks_processes()
-    if error is None:
+    if error is None and pids is not None:
         snapshot["processes"] = [{"pid": pid, "name": "SLDWORKS.exe", "created": None} for pid in sorted(pids)]
     else:
         snapshot["error"] = (snapshot["error"] + "; " if snapshot["error"] else "") + f"tasklist: {error}"
@@ -1072,6 +1121,7 @@ class SolidWorksSession:
         self.attached = False
         #: documents this job opened (IModelDoc2 objects, resolved to a title at close time)
         self.opened: list[Any] = []
+        self._preexisting_titles: set[str] = set()
         self._launch_pid: int | None = None
         self._dispatch_created = False
         self._pythoncom: Any = None
@@ -1090,6 +1140,7 @@ class SolidWorksSession:
             "connected_via": None,
             "owned": False,
             "pid": None,
+            "pid_unknown": False,
             "attach_error": None,
             "activation": None,
             "launch": None,
@@ -1109,7 +1160,7 @@ class SolidWorksSession:
         log(f"SolidWorks processes before connect: {_format_process_list(before, enum_error)}")
         try:
             self._connect(before)
-            self._finish_connect(before)
+            self._finish_connect(before, enum_error=enum_error)
         except DriverError as exc:
             self._fail_connect(exc, before, enum_error, connect_started)
             raise
@@ -1158,29 +1209,53 @@ class SolidWorksSession:
         self.sw = _wrap_dynamic(raw)
         self.pid = int(_f(member(self.sw, "GetProcessID", default=0)) or 0)
 
-    def _finish_connect(self, before: set[int] | None) -> None:
+    def _finish_connect(self, before: set[int] | None, *, enum_error: str | None = None) -> None:
         """Ownership, revision and visibility once COM answers."""
         if self._launch_pid is not None:
             # The launcher is ours; if COM answered with a different pid it handed
             # us the pre-existing single instance, which must not be quit.
-            self.owned = self.pid == self._launch_pid
+            self.owned = bool(self.pid and self.pid == self._launch_pid)
         elif self._dispatch_created:
-            # DispatchEx created the server; if it reported a pid that was already
-            # running the server was single-instance and belongs to the user.
-            self.owned = bool(before is None or (self.pid and self.pid not in before))
+            # Claim ownership ONLY with hard evidence: process enumeration succeeded,
+            # we have a positive pid, and that pid was not already running before DispatchEx.
+            self.owned = bool(
+                enum_error is None
+                and before is not None
+                and self.pid
+                and self.pid not in before
+            )
         else:
             self.owned = False
+        pid_unknown = bool(
+            not self.pid
+            or (self._dispatch_created and (enum_error is not None or before is None))
+        )
         connected_via = self.connectivity.get("connected_via") or (
             "attach" if self.attached else "launch"
         )
-        self.connectivity.update(owned=self.owned, pid=self.pid or None, connected_via=connected_via)
+        self.connectivity.update(
+            owned=self.owned,
+            pid=self.pid or None,
+            pid_unknown=pid_unknown,
+            connected_via=connected_via,
+        )
+        if enum_error is not None:
+            self.connectivity["enumeration_error"] = enum_error
+        if self._dispatch_created and not self.owned and (enum_error is not None or before is None):
+            log(
+                f"process enumeration failed ({enum_error or 'unknown'}); refusing ownership of pid={self.pid} "
+                "(CloseAllDocuments and ExitApp will not be called)",
+                "WARN",
+            )
         self.revision = str(try_member(self.sw, "RevisionNumber", default="") or "")
         self.build_numbers = [
             int(value)
             for value in as_list(try_member(self.sw, "GetBuildNumbers2"))
-            if isinstance(value, (int, float))
+            if not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(float(value))
         ]
-        if not self.visible():
+        if self.owned and self.pid:
+            _write_app_pid_sidecar(self.pid)
+        if self.owned and not self.visible():
             try:
                 self.sw.Visible = False
                 log("SolidWorks window hidden (batch mode)")
@@ -1269,13 +1344,30 @@ class SolidWorksSession:
 
     def track(self, document: Any) -> None:
         """Remember a document this job opened so the session can close it."""
-        if document is not None:
-            self.opened.append(document)
+        if document is None:
+            return
+        if any(existing is document for existing in self.opened):
+            return
+        title = self._document_title(document)
+        if title:
+            norm = title.lower()
+            if any(self._document_title(existing).lower() == norm for existing in self.opened):
+                return
+        self.opened.append(document)
 
     def _document_title(self, document: Any) -> str:
         if isinstance(document, str):
             return document
         return str(try_member(document, "GetTitle", default="") or "")
+
+    def _is_preexisting_doc(self, title: str) -> bool:
+        norm = title.strip().lower()
+        if not norm:
+            return False
+        if norm in self._preexisting_titles:
+            return True
+        stem = Path(title).stem.lower()
+        return stem in self._preexisting_titles
 
     def _close_documents(self) -> None:
         if self.owned:
@@ -1295,6 +1387,9 @@ class SolidWorksSession:
             if not title or title in seen:
                 continue
             seen.add(title)
+            if not self.owned and self._is_preexisting_doc(title):
+                log(f"leaving pre-existing user document open: {title!r}")
+                continue
             try:
                 closed = bool(self.sw.CloseDoc(title))
             except Exception as exc:  # noqa: BLE001
@@ -1334,6 +1429,7 @@ class SolidWorksSession:
             self.sw.ExitApp()
         except Exception as exc:  # noqa: BLE001 - fall through to the wait/kill below
             log(f"ExitApp raised: {exc}", "WARN")
+        _clear_app_pid_sidecar()
         if _wait_for_process_exit(self.pid, exit_timeout):
             log("SolidWorks process exited after ExitApp")
             _settle_after_exit(settle_s)
@@ -1573,6 +1669,10 @@ class SolidWorksSession:
         existing = try_member(self.sw, "GetOpenDocumentByName", target)
         if existing is not None:
             log(f"reusing the document already open for {target}")
+            if not self.owned:
+                for alias in (target, Path(target).name, Path(target).stem, self._document_title(existing)):
+                    if alias:
+                        self._preexisting_titles.add(str(alias).strip().lower())
             return existing
         errors = _byref_int()
         warnings = _byref_int()
@@ -1789,11 +1889,15 @@ class SolidWorksSession:
                     "a template dialog and block a batch import",
                     hint="set a default template once in SolidWorks, or provide options.template_part",
                 )
+            self._restore.append(("SetUserPreferenceStringValue", (preference, current)))
             self.sw.SetUserPreferenceStringValue(preference, str(found))
             resolved[label] = str(found)
             log(f"set default {label} template to {found}")
+        prior_toggle = self._get_toggle(SW_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES)
         try:
             self.sw.SetUserPreferenceToggle(SW_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES, True)
+            if prior_toggle is not None and not prior_toggle:
+                self._restore.append(("SetUserPreferenceToggle", (SW_TOGGLE_ALWAYS_USE_DEFAULT_TEMPLATES, False)))
         except Exception as exc:  # noqa: BLE001 - cosmetic, the paths above are what matter
             log(f"could not set swAlwaysUseDefaultTemplates: {exc}", "WARN")
         self._templates = resolved
@@ -1803,14 +1907,20 @@ class SolidWorksSession:
         exe_root = self._exe_path().parent
         program_data = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
         app_data = Path(os.environ.get("APPDATA", ""))
-        roots = [
-            exe_root / "data" / "templates",
-            exe_root / "templates",
-            program_data / "SOLIDWORKS",
-            program_data / "SolidWorks",
-            app_data / "SOLIDWORKS",
-            app_data / "SolidWorks",
-        ]
+        roots: list[Path] = []
+        env_tmpl_dir = os.environ.get("SWNX_SW_TEMPLATE_DIR")
+        if env_tmpl_dir:
+            roots.append(Path(env_tmpl_dir))
+        roots.extend(
+            [
+                exe_root / "data" / "templates",
+                exe_root / "templates",
+                program_data / "SOLIDWORKS",
+                program_data / "SolidWorks",
+                app_data / "SOLIDWORKS",
+                app_data / "SolidWorks",
+            ]
+        )
         for root in roots:
             if not root.exists():
                 continue
@@ -1901,12 +2011,14 @@ class SolidWorksSession:
             return entry, report is not None
 
         try:
-            # 1) documented preference, straight to the final path
+            # 1) documented preference, staged so a failed attempt cannot corrupt target
+            first_stage = target.with_name(f"{target.stem}.try0{target.suffix}")
+            temporaries.append(first_stage)
             entry, valid = attempt_export(
-                "swStepAP", SW_PREF_STEP_AP, STEP_AP_VALUES[requested], target
+                "swStepAP", SW_PREF_STEP_AP, STEP_AP_VALUES[requested], first_stage
             )
             if valid:
-                winner, winner_attempt = target, entry
+                winner, winner_attempt = first_stage, entry
             else:
                 # 2) only an *invalid* export justifies other preferences; each
                 #    attempt goes to its own file, first valid one wins.
@@ -2320,16 +2432,16 @@ def _surface_fields(surface: Any, kind: str, code: int | None, face: Any) -> tup
     never claims more precision than was verified.
     """
     if kind == "plane":
-        params = [_f(value) for value in as_list(try_member(surface, "PlaneParams"))]
+        params = [_clean_float(value) for value in as_list(try_member(surface, "PlaneParams"))]
         normal = _round_vec(params[:3], 9) if len(params) >= 3 else None
-        point = _round_vec([value * 1000.0 for value in params[3:6]], 6) if len(params) >= 6 else None
+        point = _round_vec(params[3:6], 6, scale=1000.0) if len(params) >= 6 else None
         signature = (kind, tuple(normal or ()), tuple(point or ()))
         return {"normal": normal, "point_mm": point}, signature
     if kind == "cylinder":
-        params = [_f(value) for value in as_list(try_member(surface, "CylinderParams"))]
-        origin = _round_vec([value * 1000.0 for value in params[0:3]], 6) if len(params) >= 3 else None
+        params = [_clean_float(value) for value in as_list(try_member(surface, "CylinderParams"))]
+        origin = _round_vec(params[0:3], 6, scale=1000.0) if len(params) >= 3 else None
         axis = _round_vec(params[3:6], 9) if len(params) >= 6 else None
-        radius = round(params[6] * 1000.0, 6) if len(params) >= 7 and params[6] is not None else None
+        radius = _clean_float(params[6], scale=1000.0, digits=6) if len(params) >= 7 else None
         internal = try_member(face, "FaceInSurfaceSense")
         internal = bool(internal) if isinstance(internal, bool) else None
         signature = (kind, tuple(axis or ()), radius, internal)
@@ -2337,10 +2449,10 @@ def _surface_fields(surface: Any, kind: str, code: int | None, face: Any) -> tup
             "origin_mm": origin,
             "axis": axis,
             "radius_mm": radius,
-            "diameter_mm": round(radius * 2.0, 6) if radius is not None else None,
+            "diameter_mm": _clean_float(radius * 2.0, digits=6) if radius is not None else None,
             "internal": internal,
         }, signature
-    params = [_f(value) for value in as_list(try_member(surface, f"{kind.capitalize()}Params"))]
+    params = [_clean_float(value) for value in as_list(try_member(surface, f"{kind.capitalize()}Params"))]
     if not params:
         params = []
     signature = (kind, code, tuple(round(value, 9) if value is not None else None for value in params))
@@ -2839,6 +2951,7 @@ def job_probe(request: dict) -> dict:
                 "connected_via": session.connectivity.get("connected_via")
                 or ("attach" if session.attached else "launch"),
                 "process_owned": session.owned,
+                "pid_unknown": bool(session.connectivity.get("pid_unknown", False)),
                 "keep_app": bool(session.exit_plan()["keep_app"]),
                 "deep": deep,
                 "connectivity": dict(session.connectivity),
@@ -3031,13 +3144,21 @@ def job_export(request: dict) -> dict:
         ir_doc = None
         if options.get("collect_ir"):
             ir_doc = extract_ir(session, model, source, options, kind="part", full=False)
+        app_label = session.app_label()
+        export_warnings: list[str] = []
+        if fmt == "step" and isinstance(details.get("step_ap"), dict) and not details["step_ap"].get("matched"):
+            export_warnings.append(
+                f"requested STEP {details['step_ap'].get('requested')} but wrote {details['step_ap'].get('achieved') or 'unknown'}"
+            )
+        if isinstance(ir_doc, dict):
+            export_warnings.extend((ir_doc.get("diagnostics") or {}).get("warnings") or [])
     return {
         "ok": True,
         "kind": "export",
-        "app": f"SolidWorks {session.app_year() or ''}".strip(),
+        "app": app_label,
         "app_version": session.revision,
         "outputs": [str(target)],
-        "warnings": [],
+        "warnings": export_warnings,
         "error": None,
         "export": provenance,
         "ir": ir_doc,

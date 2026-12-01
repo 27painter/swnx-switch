@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -87,6 +88,13 @@ DEFAULT_TOLERANCES: dict[str, float] = {
     "mass_rel": 1e-3,
     "mass_abs_kg": 1e-9,
     "density_rel": 1e-6,
+    "density_abs_kg_m3": 1e-9,
+}
+
+TOLERANCE_ALIASES: dict[str, str] = {
+    "bbox_mm": "bbox_abs_mm",
+    "corner_mm": "bbox_corner_abs_mm",
+    "centroid_mm": "centroid_abs_mm",
 }
 
 #: Limitations always attached to a comparison; the report repeats them so a
@@ -98,6 +106,11 @@ DEFAULT_LIMITATIONS = (
     "特征差异仅作信息记录，不参与结论。",
     "面/边计数 (face/edge counts) 可能因 STEP 导出重排或切分面而变化，仅作信息记录。",
     "本报告不检查 PMI/标注、装配约束、颜色与外观。",
+)
+
+_CRITICAL_DRIVER_WARNING_RE = re.compile(
+    r"mass\s+propert|GetMassProperties|CreateMassProperty|IMassProperty\.(?:Volume|SurfaceArea)|read\s+FAILED",
+    re.IGNORECASE,
 )
 
 
@@ -139,7 +152,13 @@ def _vec3(value: Any) -> list[float] | None:
 
 
 def _round(value: float | None, digits: int = 9) -> float | None:
-    return None if value is None else round(float(value), digits)
+    if value is None:
+        return None
+    number = float(value)
+    if not math.isfinite(number):
+        return None
+    rounded = round(number, digits)
+    return 0.0 if rounded == 0.0 else rounded
 
 
 def _clean(value: Any) -> Any:
@@ -181,12 +200,21 @@ def _diagnostics(doc: Any) -> dict:
 def _string_list(value: Any) -> list[str]:
     if not isinstance(value, (list, tuple)):
         return []
-    return [str(item) for item in value]
+    return [str(item) for item in value if item is not None and str(item).strip()]
 
 
 # --------------------------------------------------------------------------- #
 # measurement extraction
 # --------------------------------------------------------------------------- #
+def _nonneg_int(value: Any) -> tuple[int | None, bool]:
+    """Return ``(int_value, is_invalid)`` rejecting booleans, floats, and negatives."""
+    if value is None:
+        return None, False
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None, True
+    return value, False
+
+
 def _bodies(doc: Any) -> dict | None:
     """Body count/type/topology totals, or ``None`` when the field is absent.
 
@@ -197,25 +225,38 @@ def _bodies(doc: Any) -> dict | None:
     bodies = _model(doc).get("bodies")
     if not isinstance(bodies, list):
         return None
-    facts: dict[str, Any] = {"count": len(bodies), "solid": 0, "types": {}, "faces": None, "edges": None}
+    facts: dict[str, Any] = {
+        "count": len(bodies),
+        "solid": 0,
+        "types": {},
+        "faces": None,
+        "edges": None,
+        "malformed": 0,
+        "invalid_topology": 0,
+    }
     faces_total = 0
     edges_total = 0
     have_faces = False
     have_edges = False
     for body in bodies:
         if not isinstance(body, dict):
+            facts["malformed"] += 1
             continue
         kind = str(body.get("type") or "unknown")
         facts["types"][kind] = facts["types"].get(kind, 0) + 1
         if kind == "solid":
             facts["solid"] += 1
-        faces = _num(body.get("faces"))
-        if faces is not None:
-            faces_total += int(faces)
+        faces, bad_faces = _nonneg_int(body.get("faces"))
+        if bad_faces:
+            facts["invalid_topology"] += 1
+        elif faces is not None:
+            faces_total += faces
             have_faces = True
-        edges = _num(body.get("edges"))
-        if edges is not None:
-            edges_total += int(edges)
+        edges, bad_edges = _nonneg_int(body.get("edges"))
+        if bad_edges:
+            facts["invalid_topology"] += 1
+        elif edges is not None:
+            edges_total += edges
             have_edges = True
     if have_faces:
         facts["faces"] = faces_total
@@ -242,18 +283,38 @@ def _bbox(doc: Any) -> dict:
     """
     bbox = _model(doc).get("bounding_box")
     if not isinstance(bbox, dict):
-        return {"size": [None, None, None], "min": None, "max": None, "derived": False, "present": False}
+        return {
+            "size": [None, None, None],
+            "min": None,
+            "max": None,
+            "derived": False,
+            "present": False,
+            "invalid_axes": [],
+        }
     lo_axes = _axes3(bbox.get("min_mm"))
     hi_axes = _axes3(bbox.get("max_mm"))
     lo = lo_axes if all(axis is not None for axis in lo_axes) else None
     hi = hi_axes if all(axis is not None for axis in hi_axes) else None
     axes: list[float | None] = _axes3(bbox.get("size_mm"))
     derived = False
+    invalid_axes: list[int] = []
     for index in range(3):
+        if lo_axes[index] is not None and hi_axes[index] is not None and lo_axes[index] > hi_axes[index]:  # type: ignore[operator]
+            invalid_axes.append(index)
+        if axes[index] is not None and axes[index] < 0:  # type: ignore[operator]
+            if index not in invalid_axes:
+                invalid_axes.append(index)
         if axes[index] is None and lo is not None and hi is not None:
             axes[index] = hi[index] - lo[index]  # type: ignore[operator]
             derived = True
-    return {"size": axes, "min": lo, "max": hi, "derived": derived, "present": True}
+    return {
+        "size": axes,
+        "min": lo,
+        "max": hi,
+        "derived": derived,
+        "present": True,
+        "invalid_axes": invalid_axes,
+    }
 
 
 def _features(doc: Any) -> list[dict] | None:
@@ -295,7 +356,10 @@ def _material_name(doc: Any) -> str | None:
 
 def _units(doc: Any) -> str | None:
     units = _model(doc).get("units")
-    return str(units) if units is not None else None
+    if units is None:
+        return None
+    text = str(units).strip()
+    return text or None
 
 
 # --------------------------------------------------------------------------- #
@@ -348,11 +412,27 @@ def _scalar_check(
     severity: str = "required",
     missing: str | None = None,
     fail_hint: str = "",
+    allow_zero: bool = False,
 ) -> dict:
     """Compare one scalar measurement with a relative tolerance and abs floor."""
     if expected is None or actual is None:
         detail = missing or "缺少测量值：参考件或转换件未提供该字段，无法核对 (unavailable)"
         return _unavailable(check_id, label, detail, severity=severity, unit=unit)
+    if not allow_zero and expected == 0 and actual == 0:
+        unit_suffix = f" {unit}" if unit else ""
+        return _check(
+            check_id,
+            label,
+            "unavailable",
+            f"退化测量值 0.0{unit_suffix}（两侧均为 0，疑似驱动读取失败，无法作为有效证据 / unavailable）",
+            expected=expected,
+            actual=actual,
+            delta=None,
+            tolerance=None,
+            unit=unit,
+            severity=severity,
+            extra={"delta_rel": None, "degenerate_zero": True},
+        )
     delta = actual - expected
     tolerance = max(abs_tol, rel_tol * abs(expected))
     status = "pass" if abs(delta) <= tolerance else "fail"
@@ -388,8 +468,8 @@ def _check_ir_schema(reference: dict, candidate: dict) -> dict:
 
     Why: a driver can emit a JSON file that looks plausible but breaks the IR
     contract (missing ``geometry_digest`` buckets, ``bodies`` not a list).  The
-    numeric checks below still read what they can, but the report must say the
-    evidence came from a malformed document.
+    numeric checks below still read what they can, but an invalid IR cannot
+    underwrite a passing verification verdict.
     """
     problems: list[str] = []
     for role, doc in (("参考件", reference), ("转换件", candidate)):
@@ -399,40 +479,65 @@ def _check_ir_schema(reference: dict, candidate: dict) -> dict:
         for problem in ir.validate(doc):
             problems.append(f"{role}: {problem}")
     if not problems:
-        return _check("ir_schema", "IR 结构 (schema)", "pass", "两份文档均通过 swnx.ir/1 结构校验", severity="optional")
+        return _check("ir_schema", "IR 结构 (schema)", "pass", "两份文档均通过 swnx.ir/1 结构校验", severity="required")
     detail = "结构异常：" + "；".join(problems[:6])
     if len(problems) > 6:
         detail += f" 等 {len(problems)} 项"
-    return _check("ir_schema", "IR 结构 (schema)", "warn", detail, severity="optional")
+    return _check("ir_schema", "IR 结构 (schema)", "fail", detail, severity="required")
 
 
-def _check_units(reference: dict, candidate: dict) -> dict:
-    """Both documents must declare millimetres; a unit mismatch invalidates every number.
+def _check_units(reference: dict, candidate: dict, tol: Mapping[str, float] | None = None) -> dict:
+    """Both documents must declare millimetres; a missing or mismatched unit invalidates numbers.
 
-    Why: the IR contract is mm-only, but a broken unit conversion is exactly
-    the failure mode this validator exists for, so the units claim is checked
-    before any numeric comparison.
+    Why: the IR contract is mm-only, and a silent unit bug cannot be trusted.
+    Callers migrating legacy fixtures without ``model.units`` can opt out via
+    ``tolerances={"require_declared_units": 0}``.
     """
     ref_units, cand_units = _units(reference), _units(candidate)
+    require_declared = tol.get("require_declared_units", 1.0) if tol else 1.0
     if ref_units is None and cand_units is None:
+        if require_declared > 0:
+            return _unavailable(
+                "units",
+                "单位 (units)",
+                "两份文档均未声明单位 (model.units 缺失)，无法确认数值单位",
+                severity="required",
+            )
         return _check(
             "units",
             "单位 (units)",
             "warn",
-            "两份文档均未声明单位；按 IR 约定视为 mm",
+            "两份文档均未声明单位；按兼容覆盖 require_declared_units=0 视为 mm",
             severity="required",
         )
     if ref_units is None or cand_units is None:
         missing = "参考件" if ref_units is None else "转换件"
+        if require_declared > 0:
+            return _unavailable(
+                "units",
+                "单位 (units)",
+                f"{missing}未声明单位 (model.units 缺失)，无法确认数值单位",
+                severity="required",
+            )
         return _check(
             "units",
             "单位 (units)",
             "warn",
-            f"{missing}未声明单位；其余数值按 mm 处理（IR 约定）",
+            f"{missing}未声明单位；按兼容覆盖 require_declared_units=0 视为 mm",
             severity="required",
         )
-    if ref_units == cand_units == "mm":
+    if ref_units == "mm" and cand_units == "mm":
         return _check("units", "单位 (units)", "pass", "两侧单位均为 mm", expected="mm", actual="mm", severity="required")
+    if ref_units == cand_units:
+        return _check(
+            "units",
+            "单位 (units)",
+            "fail",
+            f"两侧均声明非 mm 单位 ({ref_units})；IR 约定仅允许 mm，数值不可直接采信",
+            expected="mm",
+            actual=cand_units,
+            severity="required",
+        )
     return _check(
         "units",
         "单位 (units)",
@@ -454,6 +559,15 @@ def _check_body_count(reference: dict, candidate: dict) -> dict:
         missing = "参考件 " if ref_bodies is None else ""
         missing += "转换件" if cand_bodies is None else ""
         return _unavailable("body_count", "实体数量 (bodies)", f"{missing}缺少 model.bodies，无法核对")
+    if ref_bodies["malformed"] or cand_bodies["malformed"]:
+        return _check(
+            "body_count",
+            "实体数量 (bodies)",
+            "fail",
+            f"model.bodies 含非对象条目（参考件 {ref_bodies['malformed']} 项，转换件 {cand_bodies['malformed']} 项）",
+            expected=ref_bodies["count"],
+            actual=cand_bodies["count"],
+        )
     expected, actual = ref_bodies["count"], cand_bodies["count"]
     base = {
         "expected": expected,
@@ -468,6 +582,23 @@ def _check_body_count(reference: dict, candidate: dict) -> dict:
             "实体数量 (bodies)",
             "fail",
             f"实体数量 {expected} -> {actual}；转换可能丢失或拆分实体 (body loss/split)",
+            **base,
+        )
+    ref_vol = _num(_props(reference).get("volume_mm3"))
+    cand_vol = _num(_props(candidate).get("volume_mm3"))
+    inconsistent: list[str] = []
+    if ref_bodies["solid"] > 0 and ref_vol is not None and ref_vol <= 0:
+        inconsistent.append(f"参考件有 {ref_bodies['solid']} 个实体但体积为 {_g(ref_vol)} mm3")
+    if cand_bodies["solid"] > 0 and cand_vol is not None and cand_vol <= 0:
+        inconsistent.append(f"转换件有 {cand_bodies['solid']} 个实体但体积为 {_g(cand_vol)} mm3")
+    if inconsistent:
+        return _check(
+            "body_count",
+            "实体数量 (bodies)",
+            "fail",
+            f"实体与体积自洽性失败（实体数量 {expected}）："
+            + "；".join(inconsistent)
+            + "（疑似质量属性读取失败或退化实体）",
             **base,
         )
     if ref_bodies["solid"] != cand_bodies["solid"]:
@@ -534,6 +665,17 @@ def _check_bbox_axis(reference: dict, candidate: dict, axis: int, tol: Mapping[s
     check_id = f"bbox_{name.lower()}"
     label = f"包围盒 {name} (bbox {name.lower()})"
     expected, actual = ref_bbox["size"][axis], cand_bbox["size"][axis]
+    if axis in ref_bbox["invalid_axes"] or axis in cand_bbox["invalid_axes"]:
+        return _check(
+            check_id,
+            label,
+            "fail",
+            f"包围盒 {name} 轴区间无效（min_mm > max_mm 或 size < 0）",
+            expected=expected,
+            actual=actual,
+            unit="mm",
+            severity="required",
+        )
     if expected is None or actual is None:
         return _unavailable(check_id, label, f"包围盒 {name} 轴尺寸缺失（size_mm/min_mm/max_mm 不足）")
     check = _scalar_check(
@@ -560,6 +702,15 @@ def _check_bbox_corner(reference: dict, candidate: dict, tol: Mapping[str, float
     optional because a legitimate re-origin through STEP is not "loss".
     """
     ref_bbox, cand_bbox = _bbox(reference), _bbox(candidate)
+    if ref_bbox["invalid_axes"] or cand_bbox["invalid_axes"]:
+        return _check(
+            "bbox_corner",
+            "包围盒角点 (corners)",
+            "fail",
+            "包围盒存在 min_mm > max_mm 或负尺寸，角点无意义",
+            severity="optional",
+            unit="mm",
+        )
     if ref_bbox["min"] is None or ref_bbox["max"] is None or cand_bbox["min"] is None or cand_bbox["max"] is None:
         return _unavailable(
             "bbox_corner",
@@ -570,6 +721,16 @@ def _check_bbox_corner(reference: dict, candidate: dict, tol: Mapping[str, float
         )
     ref_size = [ref_bbox["max"][i] - ref_bbox["min"][i] for i in range(3)]
     diagonal = math.sqrt(sum(size * size for size in ref_size))
+    cand_size = [cand_bbox["max"][i] - cand_bbox["min"][i] for i in range(3)]
+    cand_diagonal = math.sqrt(sum(size * size for size in cand_size))
+    if diagonal == 0 and cand_diagonal == 0:
+        return _unavailable(
+            "bbox_corner",
+            "包围盒角点 (corners)",
+            "包围盒退化为 0（两侧对角线均为 0，疑似读取失败 / unavailable）",
+            severity="optional",
+            unit="mm",
+        )
     tolerance = max(tol["bbox_corner_abs_mm"], tol["bbox_rel"] * diagonal)
     max_deviation = 0.0
     for mask in range(8):
@@ -682,7 +843,15 @@ def _check_density(reference: dict, candidate: dict, tol: Mapping[str, float]) -
             severity="optional",
             unit="kg/m3",
         )
-    tolerance = max(1e-9, tol["density_rel"] * abs(ref_density))
+    if ref_density == 0 and cand_density == 0:
+        return _unavailable(
+            "density",
+            "密度 (density)",
+            "退化测量值 0.0 kg/m3（两侧均为 0，无法作为有效密度证据 / unavailable）",
+            severity="optional",
+            unit="kg/m3",
+        )
+    tolerance = max(tol.get("density_abs_kg_m3", 1e-9), tol["density_rel"] * abs(ref_density))
     delta = cand_density - ref_density
     status = "pass" if abs(delta) <= tolerance else "fail"
     ref_material, cand_material = _material_name(reference), _material_name(candidate)
@@ -724,8 +893,24 @@ def _check_mass_density(reference: dict, candidate: dict, tol: Mapping[str, floa
             severity="optional",
             unit="kg",
         )
+    if volume == 0 and mass == 0:
+        return _unavailable(
+            "mass_density",
+            "质量一致 (mass/density)",
+            "退化测量值 0.0（体积与质量均为 0，无法做单位一致性核对 / unavailable）",
+            severity="optional",
+            unit="kg",
+        )
     side = "转换件"
     expected_mass = volume * density * 1e-9
+    if not math.isfinite(expected_mass):
+        return _unavailable(
+            "mass_density",
+            "质量一致 (mass/density)",
+            "体积与密度乘积溢出，无法做单位一致性核对",
+            severity="optional",
+            unit="kg",
+        )
     tolerance = max(tol["mass_abs_kg"], tol["mass_rel"] * abs(expected_mass))
     delta = mass - expected_mass
     status = "pass" if abs(delta) <= tolerance else "warn"
@@ -778,7 +963,8 @@ def _check_topology(reference: dict, candidate: dict) -> dict:
     face_delta = None if ref_faces is None or cand_faces is None else cand_faces - ref_faces
     edge_delta = None if ref_edges is None or cand_edges is None else cand_edges - ref_edges
     total_delta = abs(face_delta or 0) + abs(edge_delta or 0)
-    status = "pass" if total_delta == 0 else "warn"
+    bad_topology = bool(ref_bodies.get("invalid_topology") or cand_bodies.get("invalid_topology"))
+    status = "pass" if (total_delta == 0 and not bad_topology) else "warn"
     ref_faces_text = ref_faces if ref_faces is not None else "-"
     cand_faces_text = cand_faces if cand_faces is not None else "-"
     ref_edges_text = ref_edges if ref_edges is not None else "-"
@@ -790,6 +976,8 @@ def _check_topology(reference: dict, candidate: dict) -> dict:
     if edge_delta is not None:
         edge_text += f"（Δ{edge_delta:+d}）"
     detail = f"{face_text}，{edge_text}；STEP 可能重排/切分面，仅作信息参考"
+    if bad_topology:
+        detail += "；检测到非整数或负的面/边计数并已忽略"
     return _check(
         "topology",
         "面/边计数 (faces/edges)",
@@ -805,8 +993,12 @@ def _check_topology(reference: dict, candidate: dict) -> dict:
     )
 
 
+def _clean_feature_name(name: Any) -> str:
+    return " ".join(str(name or "").split())
+
+
 def _normalise_feature(feature: dict) -> tuple[str, str]:
-    return (str(feature.get("name") or "").strip().lower(), str(feature.get("type") or "").strip().lower())
+    return (_clean_feature_name(feature.get("name")).lower(), _clean_feature_name(feature.get("type")).lower())
 
 
 def _check_features(reference: dict, candidate: dict) -> dict:
@@ -837,17 +1029,43 @@ def _check_features(reference: dict, candidate: dict) -> dict:
             tolerance=0.0,
             severity="info",
         )
-    ref_map = {_normalise_feature(feature): feature for feature in ref_features}
-    cand_map = {_normalise_feature(feature): feature for feature in cand_features}
-    lost = [feature["name"] for key, feature in ref_map.items() if key not in cand_map]
-    added = [feature["name"] for key, feature in cand_map.items() if key not in ref_map]
-    type_changed = [
-        ref_map[key]["name"]
-        for key in ref_map.keys() & cand_map.keys()
-        if ref_map[key]["type"] != cand_map[key]["type"]
-    ]
+    ref_by_name: dict[str, list[tuple[str, str]]] = {}
+    for feature in ref_features:
+        norm_name, norm_type = _normalise_feature(feature)
+        ref_by_name.setdefault(norm_name, []).append((_clean_feature_name(feature.get("name")), norm_type))
+    cand_by_name: dict[str, list[tuple[str, str]]] = {}
+    for feature in cand_features:
+        norm_name, norm_type = _normalise_feature(feature)
+        cand_by_name.setdefault(norm_name, []).append((_clean_feature_name(feature.get("name")), norm_type))
+
+    lost: list[str] = []
+    added: list[str] = []
+    type_changed: list[str] = []
+    seen_order: list[str] = list(ref_by_name.keys())
+    for key in cand_by_name:
+        if key not in ref_by_name:
+            seen_order.append(key)
+    for key in seen_order:
+        ref_items = list(ref_by_name.get(key, []))
+        cand_items = list(cand_by_name.get(key, []))
+        # Match identical (name, type) pairs first so duplicates/reordering stay accurate.
+        unmatched_ref: list[tuple[str, str]] = []
+        for disp, ftype in ref_items:
+            matched_idx = next((idx for idx, (_, ctype) in enumerate(cand_items) if ctype == ftype), None)
+            if matched_idx is not None:
+                cand_items.pop(matched_idx)
+            else:
+                unmatched_ref.append((disp, ftype))
+        paired = min(len(unmatched_ref), len(cand_items))
+        for idx in range(paired):
+            type_changed.append(unmatched_ref[idx][0])
+        for disp, _ in unmatched_ref[paired:]:
+            lost.append(disp)
+        for disp, _ in cand_items[paired:]:
+            added.append(disp)
+
     changed = bool(lost or added or type_changed)
-    delta = float(len(lost) + len(type_changed))
+    delta = float(len(lost) + len(added) + len(type_changed))
     if not changed:
         return _check(
             "feature_tree",
@@ -873,12 +1091,50 @@ def _check_features(reference: dict, candidate: dict) -> dict:
         "特征树 (features)",
         "warn",
         detail,
-        expected={"count": len(ref_features), "names": [f["name"] for f in ref_features[:10]]},
-        actual={"count": len(cand_features), "names": [f["name"] for f in cand_features[:10]]},
+        expected={"count": len(ref_features), "names": [_clean_feature_name(f["name"]) for f in ref_features[:10]]},
+        actual={"count": len(cand_features), "names": [_clean_feature_name(f["name"]) for f in cand_features[:10]]},
         delta=delta,
         tolerance=0.0,
         severity="info",
         extra={"lost": lost[:20], "added": added[:20], "type_changed": type_changed[:20]},
+    )
+
+
+def _check_driver_warnings(reference: dict, candidate: dict) -> dict:
+    """Escalate critical driver diagnostics (e.g. mass property read failures) to required fail."""
+    hits: list[str] = []
+    for role, doc in (("参考件", reference), ("转换件", candidate)):
+        for message in _string_list(_diagnostics(doc).get("warnings")):
+            if _CRITICAL_DRIVER_WARNING_RE.search(message):
+                hits.append(f"{role}: {message}")
+    if not hits:
+        return _check(
+            "driver_warnings",
+            "驱动诊断 (driver)",
+            "pass",
+            "两侧未报告影响几何/质量属性读取的驱动异常",
+            expected=0,
+            actual=0,
+            delta=0.0,
+            tolerance=0.0,
+            unit="count",
+            severity="required",
+        )
+    detail = "检测到影响几何/质量属性读取的驱动告警：" + "；".join(hits[:4])
+    if len(hits) > 4:
+        detail += f" 等 {len(hits)} 条"
+    return _check(
+        "driver_warnings",
+        "驱动诊断 (driver)",
+        "fail",
+        detail,
+        expected=0,
+        actual=len(hits),
+        delta=float(len(hits)),
+        tolerance=0.0,
+        unit="count",
+        severity="required",
+        extra={"matched_warnings": hits[:10]},
     )
 
 
@@ -929,23 +1185,25 @@ def _document_summary(doc: Any, role: str) -> dict:
 def _effective_tolerances(overrides: Mapping[str, Any] | None) -> tuple[dict[str, float], list[str]]:
     """Merge per-call overrides onto :data:`DEFAULT_TOLERANCES`.
 
-    Invalid overrides (negative, non-numeric) are ignored with a note instead
-    of raising: a report that explains a bad tolerance argument is more useful
-    to an agent than a traceback.
+    Invalid overrides (negative, non-numeric, non-mapping) are ignored with a
+    note instead of raising: a report that explains a bad tolerance argument is
+    more useful to an agent than a traceback.
     """
     effective: dict[str, float] = {key: float(value) for key, value in DEFAULT_TOLERANCES.items()}
     notes: list[str] = []
     if overrides is None:
         return effective, notes
     if not isinstance(overrides, Mapping):
-        raise TypeError("tolerances must be a mapping of tolerance name -> non-negative number")
+        notes.append(f"tolerances: 忽略非法参数（应为 mapping，收到 {type(overrides).__name__}）")
+        return effective, notes
     for key, value in overrides.items():
-        name = str(key)
+        raw_name = str(key)
+        canonical = TOLERANCE_ALIASES.get(raw_name, raw_name)
         number = _num(value)
         if number is None or number < 0:
-            notes.append(f"tolerances: 忽略非法覆盖 {name}={value!r}（应为非负数字）")
+            notes.append(f"tolerances: 忽略非法覆盖 {raw_name}={value!r}（应为非负数字）")
             continue
-        effective[name] = number
+        effective[canonical] = number
     return effective, notes
 
 
@@ -997,21 +1255,21 @@ def _summarise(checks: list[dict], verdict: str) -> dict:
         if status in counts:
             counts[status] += 1
     required_unavailable = [
-        check["id"] for check in checks if check.get("severity") == "required" and check.get("status") == "unavailable"
+        str(check.get("id", "?")) for check in checks if check.get("severity") == "required" and check.get("status") == "unavailable"
     ]
-    failed = [check["id"] for check in checks if check.get("status") == "fail"]
+    failed = [str(check.get("id", "?")) for check in checks if check.get("status") == "fail"]
     failed_optional = [
-        check["id"]
+        str(check.get("id", "?"))
         for check in checks
         if check.get("status") == "fail" and check.get("severity") == "optional"
     ]
     warned = [
-        check["id"]
+        str(check.get("id", "?"))
         for check in checks
         if check.get("status") == "warn" and check.get("severity") in ("required", "optional")
     ]
     informational = [
-        check["id"]
+        str(check.get("id", "?"))
         for check in checks
         if check.get("status") == "warn" and check.get("severity") == "info"
     ]
@@ -1076,7 +1334,7 @@ def compare(reference: dict, candidate: dict, tolerances: dict | None = None) ->
 
     checks: list[dict] = [
         _check_ir_schema(reference, candidate),
-        _check_units(reference, candidate),
+        _check_units(reference, candidate, effective),
         _check_body_count(reference, candidate),
         _check_volume(reference, candidate, effective),
         _check_surface_area(reference, candidate, effective),
@@ -1090,6 +1348,7 @@ def compare(reference: dict, candidate: dict, tolerances: dict | None = None) ->
         _check_mass_density(reference, candidate, effective),
         _check_topology(reference, candidate),
         _check_features(reference, candidate),
+        _check_driver_warnings(reference, candidate),
     ]
 
     verdict = verdict_of({"checks": checks})

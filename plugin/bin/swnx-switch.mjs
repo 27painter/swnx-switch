@@ -5,7 +5,6 @@
 // can check the wiring without starting dsh, and so `swnx-switch mcp` works in
 // any MCP client.
 import { spawn, spawnSync } from "node:child_process";
-import path from "node:path";
 
 import { missingPieces, resolveLayout } from "../lib/paths.mjs";
 
@@ -78,10 +77,13 @@ function cmdMcp() {
 function main(argv) {
   const [command, ...rest] = argv;
   if (!command || command === "--help" || command === "-h") {
-    console.log("usage: swnx-switch <doctor|where|mcp|read|convert|compare|routes> [args...]");
+    console.log("usage: swnx-switch <doctor|where|mcp|probe|read|convert|compare|brief|routes> [args...]");
     console.log("  doctor   print the resolved layout and the CAD environment");
     console.log("  where    print the resolved layout");
-    console.log("  mcp      run the MCP server on stdio (for any MCP client)");
+    console.log(
+      "  mcp      run the MCP server on stdio (8 tools: swnx_probe, swnx_read_part, swnx_convert_part, " +
+        "swnx_convert_start, swnx_job_status, swnx_compare_parts, swnx_part_brief, swnx_list_routes)",
+    );
     console.log("  other    forwarded to `python -m swnx_switch.cli <args>`");
     return;
   }

@@ -7,10 +7,8 @@
 // The MCP client is resolved by ./mcp-client.mjs rather than a bare import: a
 // plugin installed with `link:` is loaded from its real path, where Node cannot
 // see the host's node_modules.
-import path from "node:path";
-
 import { loadMcpClient } from "./mcp-client.mjs";
-import { missingPieces, resolveLayout } from "./paths.mjs";
+import { checkPackageVersion, missingPieces, resolveLayout } from "./paths.mjs";
 
 const McpClient = await loadMcpClient();
 
@@ -34,6 +32,11 @@ export function apply(ctx) {
         `Set SWNX_SWITCH_HOME to the checkout (the folder containing src\\swnx_switch) ` +
         `and SWNX_PYTHON to a Python 3.10+ interpreter if it is not on PATH.`,
     );
+  }
+
+  const mismatch = checkPackageVersion(layout);
+  if (mismatch) {
+    say(`warning: ${mismatch}`);
   }
 
   ctx.plugin(McpClient, {

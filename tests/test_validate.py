@@ -57,6 +57,7 @@ EXPECTED_CHECK_IDS = (
     "mass_density",
     "topology",
     "feature_tree",
+    "driver_warnings",
 )
 
 EXPECTED_CHECK_FIELDS = ("id", "label", "status", "detail", "expected", "actual", "delta", "tolerance")
@@ -336,7 +337,8 @@ def test_compare_never_crashes_on_empty_or_partial_documents():
     no_model = {"schema": "swnx.ir/1", "generated_at": "2026-11-13T00:00:00+08:00", "model": {}}
     partial = compare(reference(), no_model)
     assert partial["verdict"] == "fail"
-    assert check_of(partial, "ir_schema")["status"] == "warn"
+    assert check_of(partial, "ir_schema")["status"] == "fail"
+    assert check_of(partial, "ir_schema")["severity"] == "required"
 
 
 def test_zero_volume_does_not_divide_by_zero():
@@ -345,13 +347,16 @@ def test_zero_volume_does_not_divide_by_zero():
     zero["model"]["mass_properties"]["volume_mm3"] = 0.0
     zero["model"]["mass_properties"]["mass_kg"] = 0.0
     same = compare(zero, zero)
-    assert check_of(same, "volume")["status"] == "pass"
+    assert check_of(same, "volume")["status"] == "unavailable"
     assert check_of(same, "volume")["delta_rel"] is None
+    assert check_of(same, "body_count")["status"] == "fail"
+    assert same["verdict"] == "fail"
 
     one_side = copy.deepcopy(reference_doc)
     one_side["model"]["mass_properties"]["volume_mm3"] = 0.0
     result = compare(one_side, reference_doc)
     assert check_of(result, "volume")["status"] == "fail"
+    assert check_of(result, "volume")["delta_rel"] is None
 
 
 def test_bbox_is_derived_from_min_max_when_size_is_absent():
@@ -403,6 +408,71 @@ def test_mass_density_mismatch_is_a_warning():
     assert check_of(result, "density")["status"] == "pass"
     assert check_of(result, "mass_density")["status"] == "warn"
     assert result["verdict"] == "warn"
+
+
+def test_degenerate_zero_mass_properties_and_bbox_never_pass():
+    """P0-3: all-zero measurements on both sides look identical but mean nothing was measured."""
+    zero = copy.deepcopy(reference())
+    zero["model"]["mass_properties"] = {"volume_mm3": 0.0, "surface_area_mm2": 0.0, "mass_kg": 0.0}
+    zero["model"]["bounding_box"] = {
+        "min_mm": [0.0, 0.0, 0.0],
+        "max_mm": [0.0, 0.0, 0.0],
+        "size_mm": [0.0, 0.0, 0.0],
+    }
+    for body in zero["model"]["bodies"]:
+        body["volume_mm3"] = 0.0
+        body["area_mm2"] = 0.0
+        body["bbox"] = {"min_mm": [0.0, 0.0, 0.0], "max_mm": [0.0, 0.0, 0.0], "size_mm": [0.0, 0.0, 0.0]}
+
+    result = compare(zero, copy.deepcopy(zero))
+    assert result["verdict"] == "fail"
+    assert check_of(result, "body_count")["status"] == "fail"
+    for check_id in ("volume", "surface_area", "bbox_x", "bbox_y", "bbox_z", "bbox_corner", "mass", "mass_density"):
+        assert check_of(result, check_id)["status"] == "unavailable", check_id
+
+
+def test_degenerate_zero_with_zero_bodies_still_fails():
+    """P0-3: even with bodies=[], zero volume/area/bbox must be unavailable and fail."""
+    empty_geo = copy.deepcopy(reference())
+    empty_geo["model"]["bodies"] = []
+    empty_geo["model"]["mass_properties"] = {"volume_mm3": 0.0, "surface_area_mm2": 0.0, "mass_kg": 0.0}
+    empty_geo["model"]["bounding_box"] = {
+        "min_mm": [0.0, 0.0, 0.0],
+        "max_mm": [0.0, 0.0, 0.0],
+        "size_mm": [0.0, 0.0, 0.0],
+    }
+
+    result = compare(empty_geo, copy.deepcopy(empty_geo))
+    assert check_of(result, "volume")["status"] == "unavailable"
+    assert result["verdict"] == "fail"
+
+
+def test_critical_driver_warning_escalates_to_required_fail():
+    """P0-3: mass-property failure warnings in diagnostics.warnings must fail the comparison."""
+    cand_bad = copy.deepcopy(candidate("candidate_identical.json"))
+    cand_bad["diagnostics"]["warnings"].append("mass properties read FAILED, wrote 0.0")
+    result = compare(reference(), cand_bad)
+    drv_check = check_of(result, "driver_warnings")
+    assert drv_check["status"] == "fail"
+    assert drv_check["severity"] == "required"
+    assert result["verdict"] == "fail"
+
+    ref_bad = copy.deepcopy(reference())
+    ref_bad["diagnostics"]["warnings"].append("GetMassProperties returned error")
+    result2 = compare(ref_bad, candidate("candidate_identical.json"))
+    assert check_of(result2, "driver_warnings")["status"] == "fail"
+    assert result2["verdict"] == "fail"
+
+    benign_cand = copy.deepcopy(candidate("candidate_identical.json"))
+    benign_cand["diagnostics"]["warnings"].extend(
+        [
+            "NX import: healed 1 edge tolerance on body X",
+            "no material is assigned to the document; density is SolidWorks' default",
+        ]
+    )
+    ok_result = compare(reference(), benign_cand)
+    assert check_of(ok_result, "driver_warnings")["status"] == "pass"
+    assert ok_result["verdict"] == "pass"
 
 
 def test_verdict_of_is_consistent_with_compare():
@@ -528,6 +598,133 @@ def test_write_report_writes_markdown_and_json():
         again = write_report(result, META, directory, stem=f"{stem}.md")
         assert again["markdown"].name == f"{stem}.md"
         assert again["json"].name == f"{stem}.json"
+    finally:
+        for leftover in directory.glob(f"{stem}*"):
+            leftover.unlink(missing_ok=True)
+
+
+def test_units_missing_and_same_non_mm_fail():
+    ref_missing = copy.deepcopy(reference())
+    del ref_missing["model"]["units"]
+    cand_missing = candidate("candidate_identical.json")
+    res_missing = compare(ref_missing, cand_missing)
+    assert check_of(res_missing, "units")["status"] == "unavailable"
+    assert res_missing["verdict"] == "fail"
+
+    res_opt = compare(ref_missing, cand_missing, tolerances={"require_declared_units": 0})
+    assert check_of(res_opt, "units")["status"] == "warn"
+
+    ref_in = copy.deepcopy(reference())
+    cand_in = candidate("candidate_identical.json")
+    ref_in["model"]["units"] = "in"
+    cand_in["model"]["units"] = "in"
+    res_in = compare(ref_in, cand_in)
+    assert check_of(res_in, "units")["status"] == "fail"
+    assert check_of(res_in, "ir_schema")["status"] == "fail"
+
+
+def test_inverted_bbox_malformed_body_and_float_topology():
+    ref_doc = reference()
+    cand_bad_bbox = candidate("candidate_identical.json")
+    cand_bad_bbox["model"]["bounding_box"] = {
+        "min_mm": [200.0, 0.0, 0.0],
+        "max_mm": [100.0, 60.0, 40.0],
+        "size_mm": [-100.0, 60.0, 40.0],
+    }
+    res_bbox = compare(ref_doc, cand_bad_bbox)
+    assert check_of(res_bbox, "bbox_x")["status"] == "fail"
+    assert check_of(res_bbox, "bbox_corner")["status"] == "fail"
+    assert res_bbox["verdict"] == "fail"
+
+    cand_bad_body = candidate("candidate_identical.json")
+    cand_bad_body["model"]["bodies"].append("not-a-dict")
+    res_body = compare(ref_doc, cand_bad_body)
+    assert check_of(res_body, "body_count")["status"] == "fail"
+
+    cand_float_topo = candidate("candidate_identical.json")
+    cand_float_topo["model"]["bodies"][0]["faces"] = 12.5
+    res_topo = compare(ref_doc, cand_float_topo)
+    assert check_of(res_topo, "topology")["status"] == "warn"
+    assert "忽略" in check_of(res_topo, "topology")["detail"]
+
+
+def test_mass_density_overflow_and_features_duplicates_and_aliases():
+    ref_doc = reference()
+    cand_huge = candidate("candidate_identical.json")
+    cand_huge["model"]["mass_properties"]["volume_mm3"] = 1e305
+    cand_huge["model"]["mass_properties"]["density_kg_m3"] = 1e10
+    res_huge = compare(ref_doc, cand_huge)
+    assert check_of(res_huge, "mass_density")["status"] == "unavailable"
+
+    ref_feat = copy.deepcopy(ref_doc)
+    ref_feat["model"]["features"] = [
+        {"name": "Hole1", "type": "Extrude", "suppressed": False},
+        {"name": "Hole1", "type": "Extrude", "suppressed": False},
+    ]
+    cand_feat = candidate("candidate_identical.json")
+    cand_feat["model"]["features"] = [
+        {"name": "Hole1", "type": "Cut", "suppressed": False},
+        {"name": "Added1", "type": "Fillet", "suppressed": False},
+    ]
+    res_feat = compare(ref_feat, cand_feat)
+    feat_check = check_of(res_feat, "feature_tree")
+    assert feat_check["status"] == "warn"
+    assert "类型变化" in feat_check["detail"]
+    assert feat_check["delta"] == 3.0  # 1 type_changed + 1 lost + 1 added
+
+    res_alias = compare(
+        ref_doc,
+        candidate("candidate_bbox_shift.json"),
+        tolerances={"corner_mm": 50.0, "centroid_mm": 50.0},
+    )
+    assert res_alias["tolerances"]["bbox_corner_abs_mm"] == 50.0
+    assert res_alias["tolerances"]["centroid_abs_mm"] == 50.0
+    res_bad_tol = compare(ref_doc, candidate("candidate_identical.json"), tolerances="not-a-mapping")  # type: ignore[arg-type]
+    assert any("tolerances" in w for w in res_bad_tol["warnings"])
+
+
+def test_report_security_verdict_tiebreak_optional_fail_and_lf():
+    bad_cand = candidate("candidate_identical.json")
+    bad_cand["model"]["mass_properties"]["volume_mm3"] *= 0.5
+    comp = compare(reference(), bad_cand)
+    # Tampered verdict must be corrected by render_markdown.
+    comp["verdict"] = "pass"
+    comp["checks"][0]["label"] = "Bad | Cell\nInjected"
+    md = render_markdown(
+        comp,
+        {"source_path": "C:\\a\\b`part\n- fake list.sldprt", "warnings": ["dup", "dup"]},
+    )
+    assert "**失败 (FAIL)**" in md
+    assert "重算结论" in md
+    assert "- fake list.sldprt" not in md or "- 参考件" in md
+    assert "Bad / Cell Injected" in md
+    assert md.count("- dup") == 1
+
+    cand_meta = candidate("candidate_identical.json")
+    cand_meta["model"]["material"]["density_kg_m3"] = 1.0
+    cand_meta["model"]["mass_properties"]["density_kg_m3"] = 1.0
+    cand_meta["model"]["mass_properties"]["mass_kg"] = 0.000125
+    comp_opt = compare(reference(), cand_meta)
+    md_opt = render_markdown(comp_opt)
+    assert "- [optional-fail]" in md_opt
+
+    # 1000000.0 vs 1000000.05 agree at 7 significant digits (1e+06) but differ at 10.
+    r_doc = reference()
+    c_doc = candidate("candidate_identical.json")
+    r_doc["model"]["mass_properties"]["volume_mm3"] = 1000000.0
+    c_doc["model"]["mass_properties"]["volume_mm3"] = 1000000.05
+    comp_tie = compare(r_doc, c_doc, tolerances={"volume_rel": 1e-8, "volume_abs_mm3": 1e-8})
+    md_tie = render_markdown(comp_tie)
+    assert "1000000.05" in md_tie
+
+    stem = workspace_temp_stem()
+    directory = ROOT / "tests"
+    try:
+        paths = write_report(comp_opt, {"mode": "test"}, directory, stem=stem)
+        raw_md = paths["markdown"].read_bytes()
+        raw_json = paths["json"].read_bytes()
+        assert b"\r\n" not in raw_md
+        assert b"\r\n" not in raw_json
     finally:
         for leftover in directory.glob(f"{stem}*"):
             leftover.unlink(missing_ok=True)

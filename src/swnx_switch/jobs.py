@@ -16,10 +16,12 @@ directory under ``work/``.
 
 from __future__ import annotations
 
+import copy
 import datetime as _dt
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -44,6 +46,8 @@ class JobRecord:
     finished_ts: float | None = None
     result: dict | None = None
     error: str | None = None
+    outcome: str | None = None
+    cancelled: bool = False
 
     def snapshot(self) -> dict:
         elapsed = (self.finished_ts or time.time()) - self.started_ts if self.started_ts else 0.0
@@ -53,11 +57,13 @@ class JobRecord:
             "state": self.state,
             "stage": self.stage,
             "elapsed_s": round(elapsed, 2),
-            "stages": list(self.stages),
+            "stages": copy.deepcopy(self.stages),
             "created_at": self.created_at,
-            "params": dict(self.params),
-            "result": self.result,
+            "params": copy.deepcopy(self.params),
+            "result": copy.deepcopy(self.result),
             "error": self.error,
+            "outcome": self.outcome,
+            "cancelled": self.cancelled,
         }
 
 
@@ -67,6 +73,7 @@ class JobManager:
     def __init__(self, max_jobs: int = MAX_JOBS) -> None:
         self._jobs: dict[str, JobRecord] = {}
         self._order: list[str] = []
+        self._evicted: deque[str] = deque(maxlen=500)
         self._lock = threading.Lock()
         self._max_jobs = max_jobs
 
@@ -113,6 +120,11 @@ class JobManager:
                 record.state = "done"
                 record.stage = "done"
                 record.result = result
+                if isinstance(result, dict):
+                    if result.get("verdict") is not None:
+                        record.outcome = str(result.get("verdict"))
+                    elif "ok" in result:
+                        record.outcome = "pass" if result.get("ok") else "fail"
                 record.finished_ts = time.time()
 
         threading.Thread(target=runner, name=f"swnx-{job_id}", daemon=True).start()
@@ -122,6 +134,18 @@ class JobManager:
         with self._lock:
             record = self._jobs.get(job_id)
             return record.snapshot() if record else None
+
+    def cancel(self, job_id: str) -> bool:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if record is None or record.state != "running":
+                return False
+            record.cancelled = True
+            return True
+
+    def was_evicted(self, job_id: str) -> bool:
+        with self._lock:
+            return job_id in self._evicted
 
     def list(self) -> list[dict]:
         with self._lock:
@@ -157,11 +181,19 @@ class JobManager:
                 continue
             if record.state != "running" and (record.finished_ts or record.started_ts) < cutoff:
                 self._jobs.pop(job_id, None)
+                self._evicted.append(job_id)
                 continue
             keep.append(job_id)
         while len(keep) > self._max_jobs:
-            oldest = keep.pop(0)
+            evict_idx = next(
+                (idx for idx, jid in enumerate(keep) if (rec := self._jobs.get(jid)) is not None and rec.state != "running"),
+                None,
+            )
+            if evict_idx is None:
+                break
+            oldest = keep.pop(evict_idx)
             self._jobs.pop(oldest, None)
+            self._evicted.append(oldest)
         self._order = keep
 
 

@@ -6,8 +6,8 @@ description: 在 SolidWorks (.sldprt) 与 Siemens NX (.prt) 之间读取零件�
 # swnx-switch：SolidWorks ⇄ NX 零件读取与互转
 
 本技能让 AI 通过本机已安装的 **SolidWorks 2025** 与 **Siemens NX 2406** 读取 `.sldprt` / `.prt`
-的数据特征，并在两种原生格式之间做**带容差校验**的双向转换。项目位于
-`D:\27painter\Documents\swnx-switch`。
+的数据特征，并在两种原生格式之间做**带容差校验**的双向转换。仓库目录可通过
+`SWNX_SWITCH_HOME` 或当前插件/CLI 所在 checkout 自动解析。
 
 **交换的是 B-Rep 几何，不保留参数化特征树。** 目标端得到导入实体/哑体，这是行业上限，
 报告里会标 `feature_tree: warn`，不要把它说成失败，也不要向用户承诺"转过去还能改参数"。
@@ -17,12 +17,12 @@ description: 在 SolidWorks (.sldprt) 与 Siemens NX (.prt) 之间读取零件�
 有 MCP 工具时先调 `swnx_probe`；没有工具时跑 CLI：
 
 ```bat
-D:\27painter\Documents\swnx-switch\swnx-switch.cmd probe
+swnx-switch.cmd probe
 ```
 
 看两个 backend 是否 `available=true`：
 
-- `available=false` → 停下来，把 hint 转告用户（NX 需 `NX_HOME`，SolidWorks 需 `SWNX_SLDPRT_EXE`）。
+- `available=false` → 停下来，把 hint 转告用户（NX 需 `NX_HOME`，SolidWorks 需 `SWNX_SW_EXE` / `SWNX_SLDPRT_EXE`）。
 - **`available=true` 只证明 exe 与 ProgID 存在，不证明现在能启动**。用户报过"probe 说可用、
   实际 SW 起不来"：要确认可运行，用 `swnx_probe {"deep": true}` 或 `probe --deep`
   （5–20 秒，会真的启动/连接一次），看 `launchable` / `reachable` / `last_error`。
@@ -63,7 +63,7 @@ D:\27painter\Documents\swnx-switch\swnx-switch.cmd probe
 | 只要读数据 | `read`，不要 convert |
 | 连续转换多个零件 | 加 `keep_app=true` / `--keep-app`，复用同一个 SolidWorks 实例，避免反复冷启动 |
 | 先确认环境能跑再转 | `preflight=true` / `--preflight`，环境不可用时几秒内失败 |
-| 报告放哪 | 默认写在目标文件旁 `<目标名>.validation.md`；可用 `--report-dir` / 工具参数 `report_dir` 集中存放 |
+| 报告放哪 | 默认写在目标文件旁 `<目标名>.validation.md`；可用 `--report-dir` / `report_dir` 集中存放，或 `--no-report-near` / `report_near: false` 禁止旁放副本 |
 | 实际写出的文件名 | 看返回值 `target_written`：SolidWorks 可能把 `.sldprt` 存成 `.SLDPRT`（Windows 不区分大小写，脚本匹配要注意） |
 | 同目录同名旧文件 | 转换成功会提示同名不同后缀的文件，别把它当成本次产物 |
 | 装配/工程图 | 能读能导，转换只标 `warn`，不要承诺语义正确 |
@@ -79,8 +79,9 @@ D:\27painter\Documents\swnx-switch\swnx-switch.cmd probe
 | `fail` | 任一必需项失败或无法确认 | 不能说成功；给出失败项 + 日志路径 |
 | `unverified` | 源是中间格式，没有独立参照 | 只报告目标件的属性，不做一致性声明 |
 
-检查项：体数、体积、表面积、包围盒每轴+角点、质心、质量/密度一致性、面/边数（info）、特征树（info）。
-`unavailable` 不算通过——缺数据时如实说"无法确认"，不要编数字。
+检查项共 16 项：IR 结构 `ir_schema`（required）、单位 `units`（required，未声明为 `unavailable` → `fail`）、体数（required）、体积（required）、表面积（required）、包围盒 X/Y/Z（required）、包围盒角点（optional）、质心（optional）、质量（optional）、密度（optional）、质量/密度一致性（optional）、面/边数（info）、特征树（info）、驱动致命警告 `driver_warnings`（required）。
+`unavailable` 不算通过——缺数据的必需检查（含缺失 `model.units`）判 `fail`，如实说"无法确认"，不要编数字。
+仅当只有 `mass`/`density` 类元数据不匹配或 `info` 项提示时结论才是 `warn`；所有必需项通不过都判 `fail`。
 正常转换的体积相对偏差应在 1e-9 量级；出现 1e-3 以上偏差先怀疑丢失实体或单位错误。
 
 ## 5. 已知坑（本机实测，直接照做）
@@ -122,11 +123,11 @@ D:\27painter\Documents\swnx-switch\swnx-switch.cmd probe
 
 | 项 | 值 |
 |---|---|
-| 项目根 | `D:\27painter\Documents\swnx-switch` |
+| 项目根 | `SWNX_SWITCH_HOME` 或当前仓库根目录 |
 | CLI | `swnx-switch.cmd`（或 `python -m swnx_switch.cli`，需 `PYTHONPATH=<repo>\src`） |
-| MCP 工具 | `swnx_probe` / `swnx_read_part` / `swnx_convert_part` / `swnx_compare_parts` / `swnx_part_brief` / `swnx_list_routes` |
-| NX | 2406，`D:\UG NX2406`（`NX_HOME`），内嵌 Python 3.10 |
+| MCP 工具（8 个） | `swnx_probe` / `swnx_read_part` / `swnx_convert_part` / `swnx_convert_start` / `swnx_job_status` / `swnx_compare_parts` / `swnx_part_brief` / `swnx_list_routes` |
+| NX | 2406，由注册表或 `NX_HOME` 探测，内嵌 Python 3.10 |
 | SolidWorks | 2025 SP05（33.5.0.53） |
 | 宿主 Python | 3.12 + pywin32 |
-| 测试 | `python scripts\run_tests.py`（92 项，无需 CAD） |
-| 端到端 | `python scripts\verify_e2e.py --mode parasolid`（真机，需 1 次授权） |
+| 测试 | `python scripts\run_tests.py`（157 项，无需 CAD） |
+| 端到端 | `python scripts\verify_e2e.py --sw-part <part.sldprt> --mode parasolid`（真机，需 1 次授权） |

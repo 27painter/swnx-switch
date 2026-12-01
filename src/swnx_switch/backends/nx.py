@@ -146,11 +146,17 @@ class NXBackend(Backend):
         self._root = Path(root) if root else None
         self._driver = Path(driver) if driver else None
         self.timeout = float(timeout)
+        self._install_env_key: tuple[str | None, str | None] | None = None
+        self._install_cache: NxInstall | None = None
 
     # -- install ----------------------------------------------------------- #
     @property
     def install(self) -> NxInstall | None:
-        return find_nx(self._root)
+        env_key = (os.environ.get("NX_HOME"), os.environ.get("UGII_BASE_DIR"))
+        if self._install_env_key != env_key:
+            self._install_cache = find_nx(self._root)
+            self._install_env_key = env_key
+        return self._install_cache
 
     def require_install(self) -> NxInstall:
         return require_nx(self._root)
@@ -187,18 +193,17 @@ class NXBackend(Backend):
         """
         install = self.require_install()
         journal = str(self.driver_path())
-        exe = _quote(install.run_journal)
         if install.ugiicmd.exists():
-            inner = '%s %s && %s %s' % (
-                _quote(install.ugiicmd),
-                _quote(install.root),
-                exe,
-                _quote(journal),
+            inner = "%s %s && %s %s" % (
+                _quote(install.ugiicmd, for_cmd=True),
+                _quote(install.root, for_cmd=True),
+                _quote(install.run_journal, for_cmd=True),
+                _quote(journal, for_cmd=True),
             )
             return 'cmd.exe /d /s /c "%s"' % inner
         # Without ugiicmd.bat the NX environment has to come from the caller's
         # environment; run_journal.exe directly is the honest fallback.
-        return "%s %s" % (exe, _quote(journal))
+        return "%s %s" % (_quote(install.run_journal), _quote(journal))
 
     def _env(self, workdir: Path) -> dict[str, str]:
         env = super()._env(workdir)
@@ -310,8 +315,11 @@ class NXBackend(Backend):
         return self.run(job, workdir=folder, timeout=timeout or self.timeout)
 
 
-def _quote(value: str | os.PathLike) -> str:
-    return '"%s"' % str(value)
+def _quote(value: str | os.PathLike, *, for_cmd: bool = False) -> str:
+    text = str(value).replace('"', "")
+    if for_cmd:
+        text = text.replace("%", "%%")
+    return '"%s"' % text
 
 
 def probe_environment() -> dict:

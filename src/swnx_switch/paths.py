@@ -9,14 +9,25 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import EnvironmentError_
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_WORKDIR = REPO_ROOT / "work"
-DEFAULT_OUTDIR = REPO_ROOT / "out"
+
+
+def _default_dir(name: str) -> Path:
+    if (REPO_ROOT / "pyproject.toml").exists():
+        return REPO_ROOT / name
+    local_app = os.environ.get("LOCALAPPDATA")
+    base = Path(local_app) if local_app else Path.home()
+    return base / "swnx-switch" / name
+
+
+DEFAULT_WORKDIR = _default_dir("work")
+DEFAULT_OUTDIR = _default_dir("out")
 
 _NX_REGISTRY = r"SOFTWARE\Siemens\NX"
 _SW_UNINSTALL = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
@@ -224,15 +235,72 @@ def host_python() -> Path:
 
 
 def ensure_workdir(path: str | os.PathLike | None = None) -> Path:
-    workdir = Path(path).resolve() if path else DEFAULT_WORKDIR
-    workdir.mkdir(parents=True, exist_ok=True)
+    raw = path or os.environ.get("SWNX_WORKDIR")
+    workdir = Path(raw).resolve() if raw else DEFAULT_WORKDIR
+    try:
+        workdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EnvironmentError_(f"cannot prepare workdir: {workdir}", detail=str(exc)) from exc
     return workdir
 
 
 def ensure_outdir(path: str | os.PathLike | None = None) -> Path:
-    outdir = Path(path).resolve() if path else DEFAULT_OUTDIR
-    outdir.mkdir(parents=True, exist_ok=True)
+    raw = path or os.environ.get("SWNX_OUTDIR")
+    outdir = Path(raw).resolve() if raw else DEFAULT_OUTDIR
+    try:
+        outdir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise EnvironmentError_(f"cannot prepare outdir: {outdir}", detail=str(exc)) from exc
     return outdir
+
+
+def _probe_lockdir(candidate: Path) -> None:
+    candidate.mkdir(parents=True, exist_ok=True)
+    probe = candidate / ".lockdir-ready"
+    fd = os.open(str(probe), os.O_CREAT | os.O_RDWR, 0o644)
+    os.close(fd)
+
+
+def _writable_dir(candidate: Path) -> bool:
+    """Create ``candidate`` if needed and verify actual write access (sandbox-safe)."""
+    try:
+        _probe_lockdir(candidate)
+        return True
+    except OSError:
+        return False
+
+
+def ensure_lockdir(path: str | os.PathLike | None = None) -> Path:
+    """Return a stable, writable lock directory independent of per-run ``run_dir``.
+
+    Order: explicit ``path``, ``$SWNX_LOCKDIR``, machine-wide
+    ``%LOCALAPPDATA%/swnx-switch/locks``, ``$SWNX_WORKDIR/.locks`` (or
+    ``DEFAULT_WORKDIR/.locks``), then the system temp directory.
+    """
+    if path:
+        target = Path(path).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    env_lockdir = os.environ.get("SWNX_LOCKDIR")
+    if env_lockdir:
+        target = Path(env_lockdir).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+
+    local_app = os.environ.get("LOCALAPPDATA")
+    desktop_root = Path(local_app) if local_app else Path.home()
+    env_workdir = os.environ.get("SWNX_WORKDIR")
+    workdir_root = Path(env_workdir).resolve() if env_workdir else DEFAULT_WORKDIR
+    candidates = (
+        (desktop_root / "swnx-switch" / "locks").resolve(),
+        (workdir_root / ".locks").resolve(),
+        (Path(tempfile.gettempdir()) / "swnx-switch" / "locks").resolve(),
+    )
+    for candidate in candidates:
+        if _writable_dir(candidate):
+            return candidate
+    _probe_lockdir(candidates[-1])
+    return candidates[-1]
 
 
 def describe_environment() -> dict:
@@ -255,8 +323,8 @@ def describe_environment() -> dict:
         "solidworks": None
         if sw is None
         else {"exe": str(sw.exe), "version": sw.version, "source": sw.source, "com_registered": _com_registered()},
-        "workdir": str(DEFAULT_WORKDIR),
-        "outdir": str(DEFAULT_OUTDIR),
+        "workdir": str(Path(os.environ["SWNX_WORKDIR"]).resolve()) if os.environ.get("SWNX_WORKDIR") else str(DEFAULT_WORKDIR),
+        "outdir": str(Path(os.environ["SWNX_OUTDIR"]).resolve()) if os.environ.get("SWNX_OUTDIR") else str(DEFAULT_OUTDIR),
     }
 
 

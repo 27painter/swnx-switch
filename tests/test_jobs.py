@@ -82,6 +82,47 @@ def test_job_list_is_newest_first_and_prunes() -> None:
     assert len(listed) <= 3
 
 
+def test_job_snapshot_is_isolated_and_running_jobs_are_never_evicted() -> None:
+    import threading
+
+    manager = JobManager(max_jobs=2)
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow(progress):
+        started.set()
+        gate.wait(timeout=5.0)
+        return {"ok": True, "verdict": "warn"}
+
+    def instant(progress):
+        return {"ok": True, "verdict": "pass"}
+
+    slow_id = manager.start("convert", slow, params={"nested": [1]})
+    assert started.wait(timeout=2.0)
+
+    snap = manager.get(slow_id)
+    assert snap is not None
+    snap["params"]["nested"].append(99)
+    assert manager.get(slow_id)["params"]["nested"] == [1]
+
+    done1 = manager.start("convert", instant)
+    _wait(manager, done1)
+    done2 = manager.start("convert", instant)
+    _wait(manager, done2)
+    done3 = manager.start("convert", instant)
+    _wait(manager, done3)
+
+    # Running job MUST never be evicted by finished jobs; oldest finished job was evicted.
+    assert manager.get(slow_id) is not None
+    assert manager.was_evicted(done1) is True
+    assert manager.cancel(slow_id) is True
+    assert manager.get(slow_id)["cancelled"] is True
+
+    gate.set()
+    finished = _wait(manager, slow_id)
+    assert finished["outcome"] == "warn"
+
+
 if __name__ == "__main__":  # pragma: no cover
     failures = 0
     for name, func in sorted(globals().items()):
