@@ -464,7 +464,12 @@ design:
 
 ## 15. Version and roadmap
 
-**1.2.0 (current)**: fixes the last `probe --deep` wire failure (sanitiser skipped `-0.0`), reports
+**1.0.0 (current, first public release)**: dsh 0.3 compatibility — the `@deepseek-ai/dsh-mcp-client` peer range widened to
+`>=0.2.0-rc.1 <0.4.0-0` with a matching `engines.dsh`, and the plugin's MCP client resolver rewritten to take
+the running host's copy (including the one inside `app.asar`) instead of a bare import. No conversion logic
+changed.
+
+**1.2.0**: fixes the last `probe --deep` wire failure (sanitiser skipped `-0.0`), reports
 per-stage `delta_s`, the written file name and same-name siblings, adds `report_dir` / `--no-report-near`, and hardens P0/P1/P2 across validation, pipeline, backends, CLI/MCP, and plugin; 157 tests.
 
 **0.2.0**: reliability release on top of 0.1.0 — strict JSON tool boundary and slim

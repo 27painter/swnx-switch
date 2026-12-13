@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.0 — 2026-12-13
+
+**首个公开发布。** 编号从内部沿用的 `1.2.0` / `0.2.1` 重新定为 `1.0.0`：npm 上此前从未发布过这个包，
+公开版本号从 1.0.0 起步，下面的 1.2.0 段落保留作内部历史。
+
+相比内部 1.2.0，本版唯一的对外变化是 DSH 0.3.0-rc.1 兼容：只动声明与 MCP client 的解析方式，
+转换逻辑一行未改。
+
+### 变更
+
+- `plugin/package.json` 的 `peerDependencies["@deepseek-ai/dsh-mcp-client"]` 放宽为
+  `>=0.2.0-rc.1 <0.4.0-0`，并补上同区间的 `engines.dsh`。dsh 的兼容性检查先读 `engines.dsh`、再读
+  dsh peers，且把预发布算进区间——旧上界 `<0.3.0-0` 直接把 `0.3.0-rc.1` 排除在外，bundle 因此被跳过。
+- `plugin/lib/mcp-client.mjs` 重写解析顺序：先取宿主那份 mcp-client（`DSH_INSTALL_DIR`，打包版在
+  `app.asar` 内），再退回 profile 与全局安装；本地副本必须 `>= 0.3.0-rc.1` 才会被采用。原先"先裸
+  import"那一段已删掉，避免命中插件目录里的旧副本，也避免第二个 `tools` 消费者。
+- 版本号定为 `1.0.0`：`pyproject.toml`、`swnx_switch.__version__`、`plugin/package.json` 三处一致。
+
 ## 1.2.0 — 2026-11-14 (此前编号 0.2.1)
 
 第二次真机使用报告（14:20–14:33，NX → SolidWorks 一次成功、PASS）的收尾：`swnx_probe {deep:true}`

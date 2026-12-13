@@ -35,12 +35,20 @@
 ### 链接安装时的一个 Node 解析坑
 
 插件用 `link:` 安装时，dsh 通过真实路径加载它（`<path-to-swnx-switch>/plugin`），
-Node 会从这个目录向上找 `node_modules`，所以宿主自己的
-`@deepseek-ai/dsh-mcp-client`（在全局 dsh 安装目录里）**裸 import 找不到**。
-`lib/mcp-client.mjs` 处理了这件事：先正常 import，失败后按 `process.argv[1]` /
-`process.execPath` 解析，再扫全局 npm/pnpm 安装目录；都拿不到才抛带修复提示的错误。
-因此本插件同时支持"link 安装"和"拷进 profile 的 node_modules"，插件目录里不需要放
-`node_modules`。
+Node 会从这个目录向上找 `node_modules`：宿主自己的 `@deepseek-ai/dsh-mcp-client`
+**裸 import 找不到**；而如果本目录里恰好放着一份旧副本，裸 import 反而会命中它。
+两种情况都会在 dsh 0.3 下出错（第二个 mcp-client 实例会再注册一套 `tools`）。
+
+`lib/mcp-client.mjs` 因此不再"先裸 import"：
+
+1. `DSH_MCP_CLIENT_PATH`（显式指定，测试与 CI 用）；
+2. `DSH_INSTALL_DIR` 解出来的宿主副本（打包桌面版在 `app.asar` 内，例如
+   `<install>\dsh\node_modules\@deepseek-ai\dsh-mcp-client`）；
+3. profile 的 `node_modules`、`process.argv[1]` / `process.execPath` 锚点、全局 npm/pnpm 安装目录；
+4. 最后才试裸 import，而且**只有版本 `>= 0.3.0-rc.1` 才接受**。
+
+都拿不到就抛一个列出每条尝试路径的错误。因此本插件同时支持"link 安装"和"拷进 profile 的
+`node_modules`"，插件目录里不需要放 `node_modules`。
 
 插件在加载时会做三件事，任一不满足就**抛错**而不是静默注册（若 `plugin/package.json`
 与 Python 包版本号不一致也会打印 warning）：找到含

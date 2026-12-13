@@ -436,7 +436,11 @@ python scripts\verify_e2e.py --mode parasolid --force
 
 ## 15. 版本与路线图
 
-**1.2.0（当前）**：修掉 `probe --deep` 出口清洗问题、补齐阶段耗时与就近报告控制，并完成 P0/P1/P2 全链路加固（校验、管线、驱动、CLI/MCP 与插件）；157 项测试。
+**1.0.0（当前，首个公开发布）**：DSH 0.3 兼容——`@deepseek-ai/dsh-mcp-client` 的 peer 区间放宽到
+`>=0.2.0-rc.1 <0.4.0-0` 并补同区间的 `engines.dsh`；插件的 MCP client 解析改为取宿主那份
+（含打包版 `app.asar` 内的副本），不再裸 import。转换逻辑未改。
+
+**1.2.0**：修掉 `probe --deep` 出口清洗问题、补齐阶段耗时与就近报告控制，并完成 P0/P1/P2 全链路加固（校验、管线、驱动、CLI/MCP 与插件）；157 项测试。
 
 **0.2.0**：在 0.1.0 的双向转换/校验之上，按真实使用报告补可靠性：
 严格 JSON 出口与瘦身返回值、异步作业（`convert_start` + `job_status`）、SolidWorks COM 重试与
