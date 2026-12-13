@@ -436,7 +436,7 @@ python scripts\verify_e2e.py --mode parasolid --force
 
 ## 15. 版本与路线图
 
-**1.0.0（当前，首个公开发布）**：DSH 0.3 兼容——`@deepseek-ai/dsh-mcp-client` 的 peer 区间放宽到
+**1.2.1（当前，首个公开发布）**：DSH 0.3 兼容——`@deepseek-ai/dsh-mcp-client` 的 peer 区间放宽到
 `>=0.2.0-rc.1 <0.4.0-0` 并补同区间的 `engines.dsh`；插件的 MCP client 解析改为取宿主那份
 （含打包版 `app.asar` 内的副本），不再裸 import。转换逻辑未改。
 

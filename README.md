@@ -464,7 +464,7 @@ design:
 
 ## 15. Version and roadmap
 
-**1.0.0 (current, first public release)**: dsh 0.3 compatibility — the `@deepseek-ai/dsh-mcp-client` peer range widened to
+**1.2.1 (current, first public release)**: dsh 0.3 compatibility — the `@deepseek-ai/dsh-mcp-client` peer range widened to
 `>=0.2.0-rc.1 <0.4.0-0` with a matching `engines.dsh`, and the plugin's MCP client resolver rewritten to take
 the running host's copy (including the one inside `app.asar`) instead of a bare import. No conversion logic
 changed.
