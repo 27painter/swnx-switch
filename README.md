@@ -34,7 +34,7 @@ conversion, returning a `pass` / `warn` / `fail` verdict**.
 12. [Architecture and layout](#12-architecture-and-layout)
 13. [Development and testing](#13-development-and-testing)
 14. [Community research summary](#14-community-research-summary)
-15. [Version and roadmap](#15-version-and-roadmap)
+15. [Versions and roadmap](#15-versions-and-roadmap)
 16. [License and compliance](#16-license-and-compliance)
 17. [References](#17-references)
 
@@ -462,20 +462,25 @@ design:
    does B-Rep segmentation/generation, not editable feature recognition. Hence "official API + neutral
    IR" instead of feature guessing.
 
-## 15. Version and roadmap
+## 15. Versions and roadmap
 
-**1.2.1 (current, first public release)**: dsh 0.3 compatibility — the `@deepseek-ai/dsh-mcp-client` peer range widened to
-`>=0.2.0-rc.1 <0.4.0-0` with a matching `engines.dsh`, and the plugin's MCP client resolver rewritten to take
-the running host's copy (including the one inside `app.asar`) instead of a bare import. No conversion logic
-changed.
+### 1.2.1
 
-**1.2.0**: fixes the last `probe --deep` wire failure (sanitiser skipped `-0.0`), reports
-per-stage `delta_s`, the written file name and same-name siblings, adds `report_dir` / `--no-report-near`, and hardens P0/P1/P2 across validation, pipeline, backends, CLI/MCP, and plugin; 157 tests.
+First public release (earlier 1.2.0 / 0.2.x builds were internal only). Adds dsh 0.3 compatibility:
+widens `@deepseek-ai/dsh-mcp-client` peer range to `>=0.2.0-rc.1 <0.4.0-0` with matching
+`engines.dsh`, and rewrites `plugin/lib/mcp-client.mjs` to resolve the running host's copy
+(including the one inside `app.asar`) instead of a bare import. No conversion logic changed.
 
-**0.2.0**: reliability release on top of 0.1.0 — strict JSON tool boundary and slim
-payloads, async jobs (`convert_start` + `job_status`), SolidWorks COM retry and ROT polling,
-`--keep-app` instance reuse, `diagnose.md`, three-state `probe --deep`, reports beside the target,
-request validation. 131 automated tests.
+<details>
+<summary>Earlier releases</summary>
+
+- **1.2.0** — Fixed the remaining `probe --deep` lossless-JSON failure (normalizing `-0.0` to `0.0`, stringifying integers beyond `2^53`, guarded by `wire.scan()`), added per-stage `delta_s` with backend/exchange labels, echoed `target_written`, warned on same-name siblings, added `report_dir` / `--no-report-near`, and hardened P0/P1/P2 findings across validation, pipeline, backends, CLI/MCP, and plugin (157 tests).
+- **0.2.0** — Reliability release on top of `0.1.0`: strict lossless-JSON tool boundary and slim payloads, async jobs (`swnx_convert_start` + `swnx_job_status`), SolidWorks COM retry and ROT polling, `--keep-app` instance reuse, `diagnose.md`, three-state `probe --deep`, reports beside target, pre-flight request validation, and metadata-only mismatches downgraded to `warn` (131 tests).
+- **0.1.0** — Initial version: neutral IR reader, SolidWorks ⇄ NX bidirectional conversion (Parasolid route), 15 tolerance checks, bilingual reports, CLI, double-click menu, MCP server, DSH plugin, and skill.
+
+</details>
+
+### Roadmap
 
 **Planned**: assembly BOM/instance mapping; `--mode step` verification on a machine with a
 licensed STEP translator; read-only drawing view/annotation extraction; directory-level batch

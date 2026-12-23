@@ -436,19 +436,23 @@ python scripts\verify_e2e.py --mode parasolid --force
 
 ## 15. 版本与路线图
 
-**1.2.1（当前，首个公开发布）**：DSH 0.3 兼容——`@deepseek-ai/dsh-mcp-client` 的 peer 区间放宽到
-`>=0.2.0-rc.1 <0.4.0-0` 并补同区间的 `engines.dsh`；插件的 MCP client 解析改为取宿主那份
-（含打包版 `app.asar` 内的副本），不再裸 import。转换逻辑未改。
+### 1.2.1
 
-**1.2.0**：修掉 `probe --deep` 出口清洗问题、补齐阶段耗时与就近报告控制，并完成 P0/P1/P2 全链路加固（校验、管线、驱动、CLI/MCP 与插件）；157 项测试。
+首个公开发布（此前的 1.2.0 / 0.2.x 仅存在于仓库内部）。适配 DSH 0.3：将
+`@deepseek-ai/dsh-mcp-client` 的 peer 区间放宽至 `>=0.2.0-rc.1 <0.4.0-0` 并补齐同区间
+`engines.dsh`；重写 `plugin/lib/mcp-client.mjs` 优先取运行中宿主的副本（含打包版 `app.asar`
+内副本），不再裸 import。转换逻辑未改。
 
-**0.2.0**：在 0.1.0 的双向转换/校验之上，按真实使用报告补可靠性：
-严格 JSON 出口与瘦身返回值、异步作业（`convert_start` + `job_status`）、SolidWorks COM 重试与
-ROT 轮询、`--keep-app` 实例复用、`diagnose.md`、三态 `probe --deep`、报告就近、入口校验。
-131 项自动化测试。
+<details>
+<summary>更早版本</summary>
 
-**0.1.0**：IR 读取、双向转换（Parasolid 路线已验证）、15 项容差校验、双语报告、
-CLI / 双击菜单 / MCP / DSH 插件 / skill。
+- **1.2.0** — 修复 `probe --deep` 残留的非无损 JSON 问题（`-0.0` 归一为 `0.0`、超 `2^53` 整数转字符串，配 `wire.scan()` 回归），补齐每阶段 `delta_s` 与 backend 标签、回显实际落盘路径 `target_written`、同名不同后缀告警、`report_dir` / `--no-report-near`，并完成校验、管线、驱动、CLI/MCP 与插件的 P0/P1/P2 全链路加固（157 项测试）。
+- **0.2.0** — 在 `0.1.0` 之上按真实使用报告补齐可靠性：严格 JSON 出口与瘦身返回值、异步作业（`swnx_convert_start` + `swnx_job_status`）、SolidWorks COM 退避重试与 ROT 轮询、`--keep-app` 实例复用、`diagnose.md`、三态 `probe --deep`、报告就近落盘、入口毫秒级校验以及仅元数据不匹配降级为 `warn`（131 项自动化测试）。
+- **0.1.0** — 首个版本：中立 IR 读取、SolidWorks ⇄ NX 双向转换（Parasolid 路线已验证）、15 项容差校验、双语报告、CLI / 双击菜单 / MCP / DSH 插件 / skill。
+
+</details>
+
+### 路线图
 
 **计划中**：装配体 BOM/实例映射；STEP 正常授权环境下的 `--mode step` 验证；
 工程图视图/标注的只读提取；批处理（目录级）转换与增量重跑；作业取消。
