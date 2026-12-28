@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.2 — 2026-12-28
+
+DSH 0.4.0-rc.1 兼容：仅声明与版本号更新，转换逻辑与插件代码零改动。
+
+### 变更
+
+- `plugin/package.json` 的 `engines.dsh` 与 `peerDependencies["@deepseek-ai/dsh-mcp-client"]` 上界从
+  `>=0.2.0-rc.1 <0.4.0-0` 放宽为 `>=0.2.0-rc.1 <0.5.0-0`（旧上界在预发布参与比较时会排除
+  `0.4.0-rc.1`）。
+- `plugin/lib/mcp-client.mjs` 的 `MIN_HOST` 保持 `0.3.0-rc.1`，0.3 与 0.4 宿主均优先命中各自的内置副本。
+- 版本号 `1.2.1` -> `1.2.2`：`plugin/package.json`、`pyproject.toml`、`src/swnx_switch/__init__.py`
+  三处一致。
+
 ## 1.2.1 — 2026-12-13
 
 **首个公开发布**（此前的 1.2.0 / 0.2.1 只存在于仓库内部，从未发到 npm）。

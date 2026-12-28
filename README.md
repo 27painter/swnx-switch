@@ -464,16 +464,17 @@ design:
 
 ## 15. Versions and roadmap
 
-### 1.2.1
+### 1.2.2
 
-First public release (earlier 1.2.0 / 0.2.x builds were internal only). Adds dsh 0.3 compatibility:
-widens `@deepseek-ai/dsh-mcp-client` peer range to `>=0.2.0-rc.1 <0.4.0-0` with matching
-`engines.dsh`, and rewrites `plugin/lib/mcp-client.mjs` to resolve the running host's copy
-(including the one inside `app.asar`) instead of a bare import. No conversion logic changed.
+Adds DeepSeek Harness 0.4.0-rc.1 compatibility: widens `engines.dsh` and
+`peerDependencies["@deepseek-ai/dsh-mcp-client"]` in `plugin/package.json` to
+`>=0.2.0-rc.1 <0.5.0-0`, keeping `MIN_HOST` at `0.3.0-rc.1` so both 0.3 and 0.4 hosts resolve
+their own copy. No conversion logic or plugin code changed.
 
 <details>
 <summary>Earlier releases</summary>
 
+- **1.2.1** — First public release (earlier 1.2.0 / 0.2.x builds were internal only). Adds dsh 0.3 compatibility: widens `@deepseek-ai/dsh-mcp-client` peer range to `>=0.2.0-rc.1 <0.4.0-0` with matching `engines.dsh`, and rewrites `plugin/lib/mcp-client.mjs` to resolve the running host's copy (including the one inside `app.asar`) instead of a bare import. No conversion logic changed.
 - **1.2.0** — Fixed the remaining `probe --deep` lossless-JSON failure (normalizing `-0.0` to `0.0`, stringifying integers beyond `2^53`, guarded by `wire.scan()`), added per-stage `delta_s` with backend/exchange labels, echoed `target_written`, warned on same-name siblings, added `report_dir` / `--no-report-near`, and hardened P0/P1/P2 findings across validation, pipeline, backends, CLI/MCP, and plugin (157 tests).
 - **0.2.0** — Reliability release on top of `0.1.0`: strict lossless-JSON tool boundary and slim payloads, async jobs (`swnx_convert_start` + `swnx_job_status`), SolidWorks COM retry and ROT polling, `--keep-app` instance reuse, `diagnose.md`, three-state `probe --deep`, reports beside target, pre-flight request validation, and metadata-only mismatches downgraded to `warn` (131 tests).
 - **0.1.0** — Initial version: neutral IR reader, SolidWorks ⇄ NX bidirectional conversion (Parasolid route), 15 tolerance checks, bilingual reports, CLI, double-click menu, MCP server, DSH plugin, and skill.
